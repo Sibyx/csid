@@ -75,6 +75,41 @@ enum Command {
         #[arg(long, default_value = csid::ble::DEFAULT_FLEET_KEY_PATH)]
         fleet_key: PathBuf,
     },
+    /// Record the SCD4x CO2 / temperature / humidity sensor continuously, in
+    /// sealed wall-clock segments, independently of Wi-Fi arms.
+    ///
+    /// The only process that may talk to the sensor while it runs. It also
+    /// writes the node_exporter textfile after each sample.
+    EnvContinuous {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value = csid::env::DEFAULT_BUS)]
+        bus: PathBuf,
+        #[arg(long, default_value = "30m", value_parser = parse_duration)]
+        segment: Duration,
+        /// Automatic self-calibration, set in sensor RAM at every start and
+        /// never persisted to its EEPROM.
+        #[arg(long, value_enum, default_value_t = Asc::Off)]
+        asc: Asc,
+        /// node_exporter textfile to replace atomically after each sample.
+        #[arg(long, value_name = "PATH")]
+        textfile: Option<PathBuf>,
+    },
+    /// Bring-up check of the SCD4x: serial, settings and a few samples.
+    ///
+    /// Stop `csid-env.service` first: two processes on one sensor corrupt
+    /// each other's transactions.
+    EnvProbe {
+        #[arg(long, default_value = csid::env::DEFAULT_BUS)]
+        bus: PathBuf,
+        /// How long to sample. The sensor updates every 5 s.
+        #[arg(long, default_value_t = 16)]
+        seconds: u64,
+        #[arg(long, value_enum, default_value_t = Asc::Off)]
+        asc: Asc,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a capture session (the systemd ExecStart).
     Run {
         /// Experiment name (resolved under --experiments) or a config path.
@@ -437,6 +472,20 @@ enum RunbookCommand {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Asc {
+    On,
+    Off,
+}
+
+#[cfg(target_os = "linux")]
+fn open_scd4x(bus: &std::path::Path) -> Result<csid::env::Scd4x<csid::env::I2cDev>> {
+    Ok(csid::env::Scd4x::new(csid::env::I2cDev::open(
+        bus,
+        csid::env::SCD4X_ADDR,
+    )?))
+}
+
 fn parse_duration(s: &str) -> Result<Duration, String> {
     humantime_serde::re::humantime::parse_duration(s).map_err(|e| e.to_string())
 }
@@ -484,6 +533,34 @@ fn dispatch(cli: &Cli) -> Result<()> {
             );
             let chain = csid::ble::FleetKeyChain::load(fleet_key)?;
             csid::hci::continuous(root, &cfg.ble, *segment, chain, stop_flag())
+        }
+        #[cfg(target_os = "linux")]
+        Command::EnvContinuous {
+            root,
+            bus,
+            segment,
+            asc,
+            textfile,
+        } => {
+            let host = std::fs::read_to_string("/etc/hostname")?.trim().to_string();
+            let opts = csid::env::ContinuousOptions {
+                root: root.clone(),
+                segment: *segment,
+                asc: *asc == Asc::On,
+                textfile: textfile.clone(),
+            };
+            csid::env::run_continuous(&mut open_scd4x(bus)?, &host, &opts, stop_flag())
+        }
+        #[cfg(target_os = "linux")]
+        Command::EnvProbe {
+            bus,
+            seconds,
+            asc,
+            json,
+        } => csid::env::probe(&mut open_scd4x(bus)?, *asc == Asc::On, *seconds, *json),
+        #[cfg(not(target_os = "linux"))]
+        Command::EnvContinuous { .. } | Command::EnvProbe { .. } => {
+            anyhow::bail!("the SCD4x reader needs Linux i2c-dev")
         }
         Command::Run {
             experiment,

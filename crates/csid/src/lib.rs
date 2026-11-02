@@ -29,6 +29,7 @@
 //! | [`engine`], [`sinks`], [`notify`] | Linux | Session orchestration, the two sinks, `sd_notify` |
 //! | [`segment`] | any | Rotating a long capture into session-shaped segments that sync and prune while it runs |
 //! | [`thermal`] | Linux (Pi) | Die temperature and the firmware throttle word — what qualifies a node for a long run |
+//! | [`env`] | any (bus: Linux i2c-dev) | SCD4x CO₂ / T / RH on I²C, sealed rotating segments, the textfile metrics |
 //! | [`marker`] | any | Block markers stamped in native `unix_ts_ns` — the boundary reference |
 //! | [`fleet`] | any | The bench cockpit: fan-out status, the pre-registered gates, session lifecycle, clock coherence |
 //!
@@ -51,6 +52,7 @@ pub mod commands;
 pub mod config;
 pub mod debugfs;
 pub mod engine;
+pub mod env;
 pub mod export;
 pub mod fleet;
 pub mod hci;
