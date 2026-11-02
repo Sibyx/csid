@@ -565,7 +565,8 @@ pub fn prometheus_text(
     s
 }
 
-const SENSOR_UP_HELP: &str = "1 while an SCD4x answers on the bus, 0 while the daemon waits for one.";
+const SENSOR_UP_HELP: &str =
+    "1 while an SCD4x answers on the bus, 0 while the daemon waits for one.";
 
 /// The textfile while no sensor answers: only `csid_env_sensor_up 0`. No serial
 /// label, because no sensor has told us one.
@@ -1000,5 +1001,89 @@ mod tests {
         let some = prometheus_text(&info(), Some((&M, 1_000_000_000)), 0);
         assert!(some.contains("csid_env_co2_ppm{serial=\"42\"} 612"));
         assert!(some.contains("csid_env_asc_enabled{serial=\"42\"} 0"));
+        assert!(some.contains("csid_env_sensor_up{serial=\"42\"} 1"));
+        assert!(prometheus_absent().contains("\ncsid_env_sensor_up 0\n"));
+    }
+
+    fn opts(root: &Path) -> ContinuousOptions {
+        ContinuousOptions {
+            root: root.to_owned(),
+            segment: Duration::from_secs(1800),
+            asc: false,
+            textfile: Some(root.join("csid_env.prom")),
+            poll: Duration::ZERO,
+            absent_retry: Duration::ZERO,
+        }
+    }
+
+    /// An enabled node with nothing wired: the daemon waits and says so. It
+    /// returns only when told to stop, and returns Ok.
+    #[test]
+    fn no_bus_is_a_wait_not_an_exit() {
+        let root = tmp_root("absent");
+        std::fs::create_dir_all(&root).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, mut tries) = (stop.clone(), 0);
+        let open = || -> Result<Scd4x<FakeBus>> {
+            tries += 1;
+            if tries == 3 {
+                flag.store(true, Ordering::Relaxed);
+            }
+            anyhow::bail!("opening /dev/i2c-1: No such file or directory")
+        };
+        run_continuous(open, "monad02", &opts(&root), stop).unwrap();
+        assert_eq!(tries, 3, "it kept looking");
+        let prom = std::fs::read_to_string(root.join("csid_env.prom")).unwrap();
+        assert!(prom.contains("csid_env_sensor_up 0"), "{prom}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A cable that comes loose: the open segment is sealed with what it has,
+    /// and the daemon goes back to waiting instead of exiting.
+    #[test]
+    fn a_sensor_that_stops_answering_seals_its_segment_and_waits() {
+        let root = tmp_root("lost");
+        std::fs::create_dir_all(&root).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, mut opened) = (stop.clone(), 0);
+        let open = || -> Result<Scd4x<FakeBus>> {
+            opened += 1;
+            if opened > 1 {
+                flag.store(true, Ordering::Relaxed);
+                anyhow::bail!("NACK at 0x62");
+            }
+            let mut serial = word(0xf896);
+            serial.extend(word(0x9f07));
+            serial.extend(word(0x3bbe));
+            let mut sample = word(0x01f4);
+            sample.extend(word(0x6667));
+            sample.extend(word(0x5eb9));
+            let replies = vec![serial, word(0), word(0), word(0), word(1), sample];
+            Ok(Scd4x::with_sleep(
+                FakeBus {
+                    writes: vec![],
+                    replies: VecDeque::from(replies),
+                },
+                no_sleep,
+            ))
+        };
+        run_continuous(open, "monad02", &opts(&root), stop).unwrap();
+        assert_eq!(opened, 2, "it looked for the sensor again");
+        let dirs: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(dirs.len(), 1);
+        let seal: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dirs[0].path().join("session.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seal["rows"], 1);
+        assert_eq!(seal["read_errors"], MAX_CONSECUTIVE_ERRORS);
+        assert_eq!(seal["sensor"]["serial"], 273_325_796_834_238u64);
+        let prom = std::fs::read_to_string(root.join("csid_env.prom")).unwrap();
+        assert!(prom.contains("csid_env_sensor_up 0"), "{prom}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

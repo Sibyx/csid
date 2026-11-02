@@ -548,8 +548,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 segment: *segment,
                 asc: *asc == Asc::On,
                 textfile: textfile.clone(),
+                poll: Duration::from_secs(1),
+                absent_retry: csid::env::ABSENT_RETRY,
             };
-            csid::env::run_continuous(&mut open_scd4x(bus)?, &host, &opts, stop_flag())
+            // A missing bus or sensor is waited for, never an exit: the node may
+            // be enabled before its sensor is wired.
+            csid::env::run_continuous(|| open_scd4x(bus), &host, &opts, stop_flag())
         }
         #[cfg(target_os = "linux")]
         Command::EnvProbe {

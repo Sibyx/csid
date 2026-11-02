@@ -74,6 +74,7 @@ pos=(); skip=0
 for a in "$@"; do
     if [[ $skip -eq 1 ]]; then skip=0; continue; fi
     if [[ "$a" == --exclude ]]; then skip=1; continue; fi
+    if [[ "$a" == --bwlimit ]]; then skip=1; echo "bwlimit-flag" >> "$RCLONE_LOG"; continue; fi
     [[ "$a" == -* ]] && continue
     pos+=("$a")
 done
@@ -108,6 +109,7 @@ run_sync() {
         CSID_SYNC_STATE_DIR="${spool}.state" \
         CSID_SYNC_MAX_INFLIGHT="${MAX_INFLIGHT:-2}" \
         CSID_SYNC_TEXTFILE_DIR="${TEXTFILE:-}" \
+        CSID_SYNC_BWLIMIT="${BWLIMIT:-}" CSID_SYNC_BWLIMIT_PERCENT="${BWLIMIT_PERCENT:-100}" \
         CHECK_FAILS="${CHECK_FAILS:-0}" \
         COPY_FAILS="${COPY_FAILS:-0}" KILL_ON_COPY="${KILL_ON_COPY:-0}" \
         bash "$SYNC" >"${OUT:-/dev/null}" 2>&1
@@ -232,6 +234,35 @@ MAX_INFLIGHT=0 run_sync "$TMP/d" "$TMP/i.log"
 rc=$?
 set -e
 if [[ $rc -eq 2 ]]; then pass "bad CSID_SYNC_MAX_INFLIGHT exits 2"; else fail "bad attempt limit should exit 2 (got $rc)"; fi
+
+echo "test 13: the upload bandwidth limit and its per-upload trial arm (IP-183 Phase 5)"
+S="$TMP/bw"; mkdir -p "$S"
+make_dir "$S/bw_20261014-020145-seg0001" complete 10
+BWLIMIT=1M BWLIMIT_PERCENT=100 OUT="$TMP/bw1.out" run_sync "$S" "$TMP/bw1.log"
+if grep -q '^bwlimit-flag$' "$TMP/bw1.log" && grep -q '^copy bw_20261014-020145-seg0001 ' "$TMP/bw1.log"; then
+    pass "limit at 100 %: rclone gets --bwlimit and the paths stay in place"
+else
+    fail "limit at 100 %: --bwlimit missing or paths moved"
+fi
+if grep -Eq '^csid-sync: shipping bw_20261014-020145-seg0001 -> .* \(bwlimit 1M\)$' "$TMP/bw1.out"; then
+    pass "the start line names the limited arm"
+else
+    fail "start line does not name the limited arm"
+fi
+S="$TMP/bw0"; mkdir -p "$S"
+make_dir "$S/bw_20261014-020145-seg0002" complete 10
+BWLIMIT=1M BWLIMIT_PERCENT=0 OUT="$TMP/bw0.out" run_sync "$S" "$TMP/bw0.log"
+if ! grep -q '^bwlimit-flag$' "$TMP/bw0.log" && grep -Eq ' \(bwlimit off\)$' "$TMP/bw0.out"; then
+    pass "limit at 0 %: no --bwlimit, and the start line names the unlimited arm"
+else
+    fail "limit at 0 %: wrong flag or wrong arm label"
+fi
+if ! grep -q 'bwlimit' "$TMP/a.out"; then pass "no limit set: no flag and no suffix"; else fail "suffix without a limit"; fi
+set +e
+BWLIMIT=fast run_sync "$S" "$TMP/bw2.log"; rc1=$?
+BWLIMIT=1M BWLIMIT_PERCENT=101 run_sync "$S" "$TMP/bw3.log"; rc2=$?
+set -e
+if [[ $rc1 -eq 2 && $rc2 -eq 2 ]]; then pass "malformed limit or share exits 2"; else fail "malformed limit/share should exit 2 (got $rc1, $rc2)"; fi
 
 echo
 if [[ $fails -eq 0 ]]; then

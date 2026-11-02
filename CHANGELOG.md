@@ -27,7 +27,17 @@ own changelog in `python/README.md`.
   never sent. The daemon is the only bus owner and writes `csid_env_*` textfile metrics
   itself. Command codes, timings and conversions cite the SCD4x datasheet v1.5 (July 2023);
   its Table 11 and Table 18 example CRCs are typos, and the tests pin the Table 37 algorithm.
-  Reason: CO2 responds to people, not phones (monad-knowledge, 2026-11-02).
+  No bus or no sensor is a wait, not an exit: the daemon logs the reason once, publishes
+  `csid_env_sensor_up 0` and looks again every 30 s; a sensor silent for 60 polls has its
+  segment sealed and the daemon waits again. It exits only when its segment root is not
+  writable. Reason: CO2 responds to people, not phones (monad-knowledge, 2026-11-02).
+- **`csid-sync` upload bandwidth limit with a per-upload trial arm** (`scripts/csid-sync`).
+  `CSID_SYNC_BWLIMIT` (an rclone rate, empty = off) and `CSID_SYNC_BWLIMIT_PERCENT` (0-100,
+  default 100): each upload gets `--bwlimit` with that probability, by an independent draw,
+  and with a limit set every start line ends `(bwlimit <rate>)` or `(bwlimit off)`. Malformed
+  values exit 2. Reason: `monad-knowledge` IP-183 Phase 5 tests whether a slower upload removes
+  the AX210 desense; random assignment per upload keeps both arms on one node, the same days
+  and the same access-point channel plan. `tests/sync.sh` test 13.
 - **`csid-sync` logs the end of each upload** (`scripts/csid-sync`). After every successful
   `rclone copy`, ship or re-ship, it prints `csid-sync: shipped <dir> in <N> s`. Reason: an
   upload over the on-board `wlan0` next to the capture channel costs the AX210 frames for

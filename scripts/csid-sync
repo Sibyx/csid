@@ -80,6 +80,36 @@ if ! [[ "$MAX_INFLIGHT" =~ ^[1-9][0-9]*$ ]]; then
     echo "csid-sync: CSID_SYNC_MAX_INFLIGHT must be a positive integer (got '$MAX_INFLIGHT')" >&2
     exit 2
 fi
+# UPLOAD BANDWIDTH LIMIT, AND ITS TRIAL (2026-11-02, monad-knowledge IP-183 Phase 5).
+# An upload over wlan0 next to the capture channel desenses the AX210. Whether a
+# slower upload (rclone --bwlimit) removes that is an open question, so the limit
+# can apply to a random share of uploads: CSID_SYNC_BWLIMIT_PERCENT of them, by an
+# independent draw per upload. Both arms then share the node, the days and the
+# access points' channel plan. With a limit set, every start line names its arm,
+# "(bwlimit <value>)" or "(bwlimit off)", which is what the analysis reads.
+BWLIMIT="${CSID_SYNC_BWLIMIT:-}"
+BWLIMIT_PERCENT="${CSID_SYNC_BWLIMIT_PERCENT:-100}"
+if [[ -n "$BWLIMIT" && ! "$BWLIMIT" =~ ^[0-9]+(\.[0-9]+)?[KMG]?$ ]]; then
+    echo "csid-sync: CSID_SYNC_BWLIMIT must be an rclone rate such as 1M (got '$BWLIMIT')" >&2
+    exit 2
+fi
+if ! [[ "$BWLIMIT_PERCENT" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
+    echo "csid-sync: CSID_SYNC_BWLIMIT_PERCENT must be an integer 0-100 (got '$BWLIMIT_PERCENT')" >&2
+    exit 2
+fi
+
+# Sets BW_ARGS (the rclone flags) and BW_NOTE (the start-line suffix) for one upload.
+draw_bwlimit() {
+    BW_ARGS=()
+    BW_NOTE=""
+    [[ -n "$BWLIMIT" ]] || return 0
+    if (( RANDOM % 100 < BWLIMIT_PERCENT )); then
+        BW_ARGS=(--bwlimit "$BWLIMIT")
+        BW_NOTE=" (bwlimit $BWLIMIT)"
+    else
+        BW_NOTE=" (bwlimit off)"
+    fi
+}
 
 command -v rclone >/dev/null || { echo "csid-sync: rclone not installed" >&2; exit 1; }
 [[ -d "$SPOOL" ]] || { echo "csid-sync: spool $SPOOL missing" >&2; exit 0; }
@@ -296,9 +326,10 @@ for dir in "$SPOOL"/*/; do
             write_gauge "$quarantined"
             continue
         fi
-        echo "csid-sync: re-shipping $session -> $dest (bucket did not match the spool)"
+        draw_bwlimit
+        echo "csid-sync: re-shipping $session -> $dest (bucket did not match the spool)$BW_NOTE"
         t_copy=$SECONDS
-        if rclone copy --checksum --exclude '.synced' "$dir" "$dest"; then
+        if rclone copy --checksum --exclude '.synced' ${BW_ARGS[@]+"${BW_ARGS[@]}"} "$dir" "$dest"; then
             end_copy "$session"
             write_marker "$dir" "${dest#"s3:${BUCKET}/"}"
             echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"
@@ -354,17 +385,18 @@ for dir in "$SPOOL"/*/; do
         write_gauge "$quarantined"
         continue
     fi
+    draw_bwlimit
     if [[ $never_closed -eq 1 ]]; then
-        echo "csid-sync: shipping never-closed $session -> $dest (sidecar left at capturing)"
+        echo "csid-sync: shipping never-closed $session -> $dest (sidecar left at capturing)$BW_NOTE"
     else
-        echo "csid-sync: shipping $session -> $dest"
+        echo "csid-sync: shipping $session -> $dest$BW_NOTE"
     fi
     # THE END OF AN UPLOAD IS LOGGED (2026-11-02). The upload on wlan0 desenses the
     # AX210 when wlan0 sits next to the capture channel, and the lake masks those
     # windows (IP-183). Without this line the end was the next csid-sync line, which
     # comes 53-61 s late on monad05 because the loop walks the rest of the spool.
     t_copy=$SECONDS
-    if rclone copy --checksum --exclude '.synced' "$dir" "$dest"; then
+    if rclone copy --checksum --exclude '.synced' ${BW_ARGS[@]+"${BW_ARGS[@]}"} "$dir" "$dest"; then
         end_copy "$session"
         write_marker "$dir" "$key"
         echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"
