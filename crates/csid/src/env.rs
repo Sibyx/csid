@@ -361,6 +361,7 @@ fn segment_index(unix_ns: u64, segment_s: u64) -> u64 {
 
 /// CLOCK_MONOTONIC in nanoseconds: survives the chrony step these RTC-less
 /// nodes take after boot, so a reader can see a seam the wall clock hides.
+#[cfg(unix)]
 pub fn mono_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -369,6 +370,18 @@ pub fn mono_ns() -> u64 {
     // SAFETY: clock_gettime writes into the timespec we pass and nothing else.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Off Unix (a Windows dev build; no sensor bus exists there) there is no
+/// CLOCK_MONOTONIC: nanoseconds since the first call, still monotonic, but not
+/// comparable with a Linux node's value.
+#[cfg(not(unix))]
+pub fn mono_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
 }
 
 /// Wall-clock aligned 30-minute (configurable) segments, the BLE grammar:
