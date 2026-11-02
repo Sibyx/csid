@@ -42,6 +42,13 @@
 //! The continuous daemon is the only process that talks to the sensor. It
 //! also writes the node_exporter textfile itself, after each sample, because a
 //! second process opening the bus mid-transaction would corrupt both reads.
+//!
+//! ## No sensor is not a failure
+//!
+//! A node can be enabled before its sensor is wired, and a cable can come
+//! loose. The daemon then waits: it logs why once, publishes
+//! `csid_env_sensor_up 0` and looks again every 30 s. It exits non-zero only
+//! when its own segment root cannot be written.
 //! `csid env-probe` exists for bring-up and refuses nothing: run it only while
 //! `csid-env.service` is stopped.
 
@@ -523,6 +530,7 @@ pub fn prometheus_text(
             "# HELP {name} {help}\n# TYPE {name} gauge\n{name}{{{l}}} {value}\n"
         ));
     };
+    gauge("csid_env_sensor_up", SENSOR_UP_HELP, "1".to_string());
     if let Some((m, ts_ns)) = last {
         gauge(
             "csid_env_co2_ppm",
@@ -557,6 +565,16 @@ pub fn prometheus_text(
     s
 }
 
+const SENSOR_UP_HELP: &str = "1 while an SCD4x answers on the bus, 0 while the daemon waits for one.";
+
+/// The textfile while no sensor answers: only `csid_env_sensor_up 0`. No serial
+/// label, because no sensor has told us one.
+pub fn prometheus_absent() -> String {
+    format!(
+        "# HELP csid_env_sensor_up {SENSOR_UP_HELP}\n# TYPE csid_env_sensor_up gauge\ncsid_env_sensor_up 0\n"
+    )
+}
+
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let tmp = path.with_extension("prom.tmp");
     std::fs::write(&tmp, text.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
@@ -564,27 +582,96 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The textfile is telemetry, not the record: a failed write is logged and the
+/// recording goes on.
+fn publish(opts: &ContinuousOptions, text: &str) {
+    if let Some(p) = &opts.textfile {
+        if let Err(e) = write_atomic(p, text) {
+            tracing::warn!("could not write the env textfile: {e:#}");
+        }
+    }
+}
+
 // --- the daemon loop -------------------------------------------------------------------
 
-/// How many consecutive failed polls end the daemon (systemd restarts it).
-/// At one poll a second this is about a minute without the sensor.
+/// Consecutive failed polls after which the sensor counts as gone. At one poll
+/// a second, about a minute. The segment is then sealed and the daemon goes
+/// back to waiting for a sensor; it does not exit.
 pub const MAX_CONSECUTIVE_ERRORS: u32 = 60;
+
+/// How often the daemon looks for a sensor while none answers.
+pub const ABSENT_RETRY: Duration = Duration::from_secs(30);
 
 pub struct ContinuousOptions {
     pub root: PathBuf,
     pub segment: Duration,
     pub asc: bool,
     pub textfile: Option<PathBuf>,
+    /// Data-ready poll interval. 1 s against the sensor's 5 s update.
+    pub poll: Duration,
+    /// Retry interval while no sensor answers ([`ABSENT_RETRY`]).
+    pub absent_retry: Duration,
 }
 
-/// Poll data-ready once a second, record each new sample, rotate on time.
+/// Sleep `d`, waking early when `stop` is set.
+fn sleep_unless_stopped(d: Duration, stop: &AtomicBool) {
+    let step = Duration::from_millis(200);
+    let mut left = d;
+    while !left.is_zero() && !stop.load(Ordering::Relaxed) {
+        let nap = left.min(step);
+        std::thread::sleep(nap);
+        left -= nap;
+    }
+}
+
+/// Run until `stop`, whatever the hardware does.
+///
+/// A node is enabled before its sensor is wired, and a cable can come loose
+/// mid-run, so "no sensor" is a state, not an error. With no bus or no sensor
+/// the daemon logs the reason once, publishes `csid_env_sensor_up 0` and tries
+/// `open` again every `absent_retry`. A sensor that stops answering for
+/// [`MAX_CONSECUTIVE_ERRORS`] polls has its segment sealed, and the daemon goes
+/// back to waiting. The only error it returns is a local one: the segment root
+/// cannot be written, which no retry fixes.
 pub fn run_continuous<B: Bus>(
-    sensor: &mut Scd4x<B>,
+    mut open: impl FnMut() -> Result<Scd4x<B>>,
     host: &str,
     opts: &ContinuousOptions,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
-    let info = bring_up(sensor, opts.asc)?;
+    let mut last_reason: Option<String> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let attached = open().and_then(|mut s| bring_up(&mut s, opts.asc).map(|info| (s, info)));
+        match attached {
+            Ok((mut sensor, info)) => {
+                last_reason = None;
+                record(&mut sensor, info, host, opts, &stop)?;
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                if last_reason.as_deref() != Some(reason.as_str()) {
+                    tracing::warn!(
+                        "no SCD4x answering; looking again every {} s: {reason}",
+                        opts.absent_retry.as_secs()
+                    );
+                    last_reason = Some(reason);
+                }
+                publish(opts, &prometheus_absent());
+                sleep_unless_stopped(opts.absent_retry, &stop);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record from one attached sensor until `stop` or until it stops answering.
+fn record<B: Bus>(
+    sensor: &mut Scd4x<B>,
+    info: SensorInfo,
+    host: &str,
+    opts: &ContinuousOptions,
+    stop: &AtomicBool,
+) -> Result<()> {
     tracing::info!(
         serial = info.serial,
         asc = on_off(info.asc_enabled),
@@ -593,13 +680,11 @@ pub fn run_continuous<B: Bus>(
         "SCD4x measuring"
     );
     let mut log = EnvLog::open(&opts.root, host, info.clone(), opts.segment)?;
+    publish(opts, &prometheus_text(&info, None, 0));
     let mut errors_total = 0u64;
     let mut consecutive = 0u32;
-    let result = loop {
-        if stop.load(Ordering::Relaxed) {
-            break Ok(());
-        }
-        std::thread::sleep(Duration::from_secs(1));
+    while !stop.load(Ordering::Relaxed) {
+        sleep_unless_stopped(opts.poll, stop);
         let polled = sensor.data_ready().and_then(|ready| {
             if ready {
                 sensor.read_measurement().map(Some)
@@ -612,9 +697,7 @@ pub fn run_continuous<B: Bus>(
                 consecutive = 0;
                 let ts = now_unix_ns();
                 log.append(&m, ts, mono_ns())?;
-                if let Some(p) = &opts.textfile {
-                    write_atomic(p, &prometheus_text(&info, Some((&m, ts)), errors_total))?;
-                }
+                publish(opts, &prometheus_text(&info, Some((&m, ts)), errors_total));
             }
             Ok(None) => consecutive = 0,
             Err(e) => {
@@ -623,20 +706,24 @@ pub fn run_continuous<B: Bus>(
                 log.note_read_error();
                 tracing::warn!("SCD4x poll failed ({consecutive} in a row): {e:#}");
                 if consecutive >= MAX_CONSECUTIVE_ERRORS {
-                    break Err(e.context(format!(
-                        "{MAX_CONSECUTIVE_ERRORS} consecutive SCD4x failures"
-                    )));
+                    tracing::warn!(
+                        serial = info.serial,
+                        "SCD4x stopped answering; sealing the segment and waiting for a sensor"
+                    );
+                    log.seal()?;
+                    publish(opts, &prometheus_absent());
+                    return Ok(());
                 }
             }
         }
         log.rotate_if_due()?;
-    };
-    // Seal what we have whatever ended the loop; then idle the sensor.
+    }
+    // Stopped: seal what we have, then idle the sensor.
     log.seal()?;
     if let Err(e) = sensor.stop_periodic() {
         tracing::warn!("could not stop the SCD4x periodic measurement: {e:#}");
     }
-    result
+    Ok(())
 }
 
 /// Bring-up check: identity, settings and `seconds` of samples, printed.

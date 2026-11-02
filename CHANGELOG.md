@@ -18,6 +18,16 @@ own changelog in `python/README.md`.
 
 ### Added
 
+- **SCD4x CO2 / temperature / humidity recorder** (`env.rs`, `csid env-continuous`,
+  `csid env-probe`). Reads a Sensirion SCD4x on Linux i2c-dev (`/dev/i2c-1`, address 0x62),
+  independently of Wi-Fi arms, into wall-clock aligned segments
+  `{host}_env-continuous_{ns}/samples.jsonl` sealed by `session.json` (`env-continuous/1`,
+  rows `env-sample/1`, each with `ts_unix_ns` and `mono_ns`). ASC is set in sensor RAM at
+  every start (`--asc off` by default) and read back into every seal; `persist_settings` is
+  never sent. The daemon is the only bus owner and writes `csid_env_*` textfile metrics
+  itself. Command codes, timings and conversions cite the SCD4x datasheet v1.5 (July 2023);
+  its Table 11 and Table 18 example CRCs are typos, and the tests pin the Table 37 algorithm.
+  Reason: CO2 responds to people, not phones (monad-knowledge, 2026-11-02).
 - **`csid-sync` logs the end of each upload** (`scripts/csid-sync`). After every successful
   `rclone copy`, ship or re-ship, it prints `csid-sync: shipped <dir> in <N> s`. Reason: an
   upload over the on-board `wlan0` next to the capture channel costs the AX210 frames for
