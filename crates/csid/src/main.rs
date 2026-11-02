@@ -115,7 +115,12 @@ enum Command {
         /// Experiment name (resolved under --experiments) or a config path.
         experiment: String,
         /// Override the configured session duration, e.g. `30s`, `10m`.
-        #[arg(long, value_parser = parse_duration)]
+        ///
+        /// Also read from `CSID_DURATION`, which the fleet's `csid@` unit takes
+        /// from `/etc/csid/run.env` beside `CSID_RUN_ID`. An arm sets the length
+        /// of one run there instead of rewriting the deployed profile, and the
+        /// sidecar records it as `duration_source = "override"`.
+        #[arg(long, env = "CSID_DURATION", value_parser = parse_duration)]
         duration: Option<Duration>,
     },
     /// Validate a configuration without capturing.
@@ -884,5 +889,42 @@ fn install_signal_handlers() {
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_duration(args: &[&str]) -> Option<Duration> {
+        match Cli::try_parse_from(args).expect("parses").command {
+            Command::Run { duration, .. } => duration,
+            _ => panic!("expected `run`"),
+        }
+    }
+
+    /// The `csid@` unit runs `csid run %i` with `/etc/csid/run.env` as its
+    /// environment, so `CSID_DURATION` there is how an arm sets one run's length.
+    #[test]
+    fn run_reads_the_duration_from_the_environment() {
+        temp_env::with_var("CSID_DURATION", Some("6h"), || {
+            assert_eq!(
+                run_duration(&["csid", "run", "walk-abba-48-night"]),
+                Some(Duration::from_secs(6 * 3600))
+            );
+        });
+    }
+
+    #[test]
+    fn the_flag_wins_over_the_environment_and_absence_means_the_profile() {
+        temp_env::with_var("CSID_DURATION", Some("6h"), || {
+            assert_eq!(
+                run_duration(&["csid", "run", "x", "--duration", "30m"]),
+                Some(Duration::from_secs(1800))
+            );
+        });
+        temp_env::with_var_unset("CSID_DURATION", || {
+            assert_eq!(run_duration(&["csid", "run", "x"]), None);
+        });
     }
 }

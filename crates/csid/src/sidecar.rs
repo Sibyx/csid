@@ -561,6 +561,17 @@ pub struct Sidecar {
     pub run_id_generated: bool,
     pub experiment: String,
     pub tag: Option<String>,
+    /// The session length csid was asked for, in seconds. Absent when the
+    /// session runs until stopped, and in every sidecar written before this
+    /// field existed (csid 0.4.1 and earlier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u64>,
+    /// Where `duration_s` came from: `"profile"` (the experiment TOML) or
+    /// `"override"` (`csid run --duration`, or `CSID_DURATION` in the unit's
+    /// environment). An arm that sets one run's length writes the override, so
+    /// a profile shared by runs of different lengths stays one profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_source: Option<String>,
     pub radio: RadioMeta,
     /// Present only for `capture.mode = "inject"` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -712,6 +723,15 @@ impl Sidecar {
             run_id_generated,
             experiment: cfg.slug().to_string(),
             tag: cfg.tag.clone(),
+            duration_s: cfg.capture.duration.map(|d| d.as_secs()),
+            duration_source: cfg.capture.duration.map(|_| {
+                if cfg.capture.duration_overridden {
+                    "override"
+                } else {
+                    "profile"
+                }
+                .to_string()
+            }),
             radio,
             inject,
             ble,

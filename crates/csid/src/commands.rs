@@ -25,6 +25,7 @@ pub fn run(
     let mut cfg = ExperimentConfig::resolve(experiment, experiment_dir)?;
     if let Some(d) = duration_override {
         cfg.capture.duration = Some(d);
+        cfg.capture.duration_overridden = true;
         // Same trap as in `bench`: shortening the session below the profile's
         // own segment length makes validate() reject the config outright. Drop
         // segmentation rather than fail — the operator asked for a short run,

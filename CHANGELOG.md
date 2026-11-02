@@ -56,6 +56,14 @@ own changelog in `python/README.md`.
   the burst writer only. Reason: `monad-knowledge` study `2026-10-26-csi-burst-features` (upper
   quantiles of this statistic track the in-room device count at least as well as the median level,
   with half the floor noise relative to their response).
+- **Session length from the environment** (`csid run`, sidecar `duration_s` and
+  `duration_source`). `csid run --duration` also reads `CSID_DURATION`, which the fleet's
+  `csid@` unit takes from `/etc/csid/run.env` beside `CSID_RUN_ID`. The sidecar records the
+  length the session was asked for (`duration_s`) and whether it came from the profile or an
+  override (`duration_source`); both fields are absent when the session runs until stopped and
+  in every older sidecar. Reason: arms that run one profile for 0.6 to 48 h rewrote `duration`
+  in the deployed TOML before each run (`monad-knowledge`, 2026-11-02), so the file on the node
+  no longer said what the profile declares.
 
 ### Fixed
 

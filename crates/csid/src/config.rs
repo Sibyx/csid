@@ -511,6 +511,13 @@ pub struct CaptureConfig {
     /// rather than run as an expensive no-op.
     #[serde(default = "default_persist")]
     pub persist: bool,
+
+    /// True when `duration` came from `csid run --duration` / `CSID_DURATION`
+    /// rather than from the profile. Never read from or written to a profile:
+    /// only the launcher knows it, and the sidecar records it as
+    /// `duration_source`.
+    #[serde(skip)]
+    pub duration_overridden: bool,
 }
 
 fn default_persist() -> bool {
@@ -528,6 +535,7 @@ impl Default for CaptureConfig {
             duration: None,
             segment_duration: None,
             persist: default_persist(),
+            duration_overridden: false,
         }
     }
 }
