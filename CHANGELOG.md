@@ -18,6 +18,12 @@ own changelog in `python/README.md`.
 
 ### Added
 
+- **`csid-sync` logs the end of each upload** (`scripts/csid-sync`). After every successful
+  `rclone copy`, ship or re-ship, it prints `csid-sync: shipped <dir> in <N> s`. Reason: an
+  upload over the on-board `wlan0` next to the capture channel costs the AX210 frames for
+  60-90 s, and `monad-knowledge` IP-183 masks those windows in the lake. Before this line the
+  end was the next csid-sync line, 53-61 s late on monad05 (2026-11-01). `tests/sync.sh`
+  checks both lines.
 - **Live burst statistic for the zone map** (`[burst]`, `burst.rs`). Off by default. When
   `enabled = true`, the live publisher thread computes, per 2-s window, the sample SD of the
   strongest-chain RSSI of the injector's frames (`02:6d:6f:6e:*`, at least `min_frames` = 100,

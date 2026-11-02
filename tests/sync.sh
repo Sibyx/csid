@@ -110,7 +110,7 @@ run_sync() {
         CSID_SYNC_TEXTFILE_DIR="${TEXTFILE:-}" \
         CHECK_FAILS="${CHECK_FAILS:-0}" \
         COPY_FAILS="${COPY_FAILS:-0}" KILL_ON_COPY="${KILL_ON_COPY:-0}" \
-        bash "$SYNC" >/dev/null 2>&1
+        bash "$SYNC" >"${OUT:-/dev/null}" 2>&1
 }
 
 copied() { grep -q "^copy $1 " "$2"; }
@@ -124,9 +124,16 @@ make_dir "$S/live_20261015-132218" capturing 600
 make_dir "$S/live_20261015-132218-seg0001" capturing 600
 echo '{"session_id": "live_20261015-132218"}' > "$TMP/status.json"
 before="$(cat "$S/dead_20261012-200151/metadata.json")"
-STATUS="$TMP/status.json" run_sync "$S" "$TMP/a.log"
+STATUS="$TMP/status.json" OUT="$TMP/a.out" run_sync "$S" "$TMP/a.log"
 
 if copied done_20261014-020145-seg0001 "$TMP/a.log"; then pass "finished session shipped"; else fail "finished session not shipped"; fi
+# The lake reads upload windows from the journal (IP-183): start and end lines both.
+if grep -Eq '^csid-sync: shipping done_20261014-020145-seg0001 -> ' "$TMP/a.out" \
+        && grep -Eq '^csid-sync: shipped done_20261014-020145-seg0001 in [0-9]+ s$' "$TMP/a.out"; then
+    pass "upload start and end are logged"
+else
+    fail "upload start or end line missing"
+fi
 if grep -q '^key=captures/v2/dt=2026-10-14/band=5/channel=48/width=HT20/role=observer/host=monadXX/run=r1/session=done_20261014-020145/segment=0001/$' \
         "$S/done_20261014-020145-seg0001/.synced" 2>/dev/null; then
     pass "marker records the v2 key"

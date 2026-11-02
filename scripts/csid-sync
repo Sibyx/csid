@@ -297,9 +297,11 @@ for dir in "$SPOOL"/*/; do
             continue
         fi
         echo "csid-sync: re-shipping $session -> $dest (bucket did not match the spool)"
+        t_copy=$SECONDS
         if rclone copy --checksum --exclude '.synced' "$dir" "$dest"; then
             end_copy "$session"
             write_marker "$dir" "${dest#"s3:${BUCKET}/"}"
+            echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"
             reshipped=$((reshipped + 1))
         else
             end_copy "$session"
@@ -357,9 +359,15 @@ for dir in "$SPOOL"/*/; do
     else
         echo "csid-sync: shipping $session -> $dest"
     fi
+    # THE END OF AN UPLOAD IS LOGGED (2026-11-02). The upload on wlan0 desenses the
+    # AX210 when wlan0 sits next to the capture channel, and the lake masks those
+    # windows (IP-183). Without this line the end was the next csid-sync line, which
+    # comes 53-61 s late on monad05 because the loop walks the rest of the spool.
+    t_copy=$SECONDS
     if rclone copy --checksum --exclude '.synced' "$dir" "$dest"; then
         end_copy "$session"
         write_marker "$dir" "$key"
+        echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"
         shipped=$((shipped + 1))
         [[ $never_closed -eq 1 ]] && rescued=$((rescued + 1))
     else
