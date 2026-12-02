@@ -231,6 +231,7 @@ impl SetupParams {
 /// Host CLOCK_MONOTONIC in nanoseconds: the ledger's clock. It is NOT the
 /// clock of a CSI record's `mono_us` (header offset 200), which is a firmware
 /// timer: see [`WallMap`].
+#[cfg(unix)]
 pub fn mono_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -239,6 +240,17 @@ pub fn mono_ns() -> u64 {
     // SAFETY: `ts` is a valid out-pointer; CLOCK_MONOTONIC always exists.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// A monotonic clock where libc has no `clock_gettime` (Windows). It counts
+/// from the first call, which is all the ledger needs: the join only compares
+/// stamps written by this process. Sensing runs on a link, which only Linux
+/// captures; this keeps the crate building on the other CI targets.
+#[cfg(not(unix))]
+pub fn mono_ns() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 // -- setup state -------------------------------------------------------------
