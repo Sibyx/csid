@@ -16,7 +16,77 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+No sidecar field changes meaning and no schema identifier bumps. The new sidecar
+fields (`capture_mode`, `link`, `summary.link_traffic`) and the new profile keys
+all have serde defaults, and a 0.4.1 profile parses unchanged. Two behaviours
+change for every session, not only for the new modes:
+
+- csid now **writes the CSI collector filters on every session** (`csi_frame_types`,
+  `csi_rate_n_flags_mask`, `csi_rate_n_flags_val`), open values included, and puts them
+  back to open at close. 0.4.1 never wrote them, so a value another tool left in the
+  driver thinned every later session without a trace.
+- The sidecar `filter` block is now **populated** from the profile. An unfiltered session
+  keeps the `no-filter` fingerprint, so it pools with the archive of 0.2.0 to 0.4.1.
+
+The access-point mode needs the iax driver with patch 0024 and
+`options iwlwifi lar_disable=0` (monad-knowledge `infra/drivers/csi/iax/`). On the
+fleet's default driver (`lar_disable=1`) every 5 GHz channel stays closed to an access
+point and the mode fails at its regulatory warm-up, with the reason.
+
 ### Added
+
+- **Access-point capture: `capture.mode = "ap"`** (`link.rs`, `[ap]`). CSI from the frames
+  the stations of this node's own AX210 access point send it. With `[ap].manage = true`
+  csid brings the access point up and stops it at close: it keeps the station interface
+  up, creates `[ap].interface` (default `ap0`) on the same radio, warms the regulatory
+  state up until the channel may initiate radiation (`regulatory = "scan"`, `"country"`
+  or `"none"`), and runs `hostapd` (WPA2-PSK, `phy = "ht" | "vht" | "he"`, 20/40/80 MHz on
+  5 GHz). Without `manage`, csid observes an access point that already beacons on
+  `[ap].interface`. Measured on monad02, 2026-12-02 (firmware 78): `AP-ENABLED` on ch149
+  at 80 MHz HE from a cold boot on both regulatory paths, with no firmware assert. The
+  order is not optional: after a firmware start every 5 GHz channel is NO-IR, and
+  `hostapd` on the station interface itself cycles it and loses a scan-learned country
+  before the first beacon.
+- **Managed station association** (`[sta].manage`, `[sta].passphrase`,
+  `[sta].power_save`). csid runs its own `wpa_supplicant` on the capture interface for
+  the session, pinned to the frequency of `[radio].channel`, waits for
+  `CTRL-EVENT-CONNECTED`, and stops it at close. Power save is off by default and the state
+  found before the session is put back at close. In one pair of whole-session counts, a
+  station that sent 2,014 datagrams with power save on gave the access point 408 CSI
+  records, and 2,146 for 2,013 with it off; that is consistent with power save batching
+  frames into fewer PPDUs (n = 1).
+- **Link address, paced traffic and transmit power** (`[link]`). An address on the link
+  interface for the session, a UDP stream to `peer` at `traffic_hz` (absolute-deadline
+  pacing, missed slots skipped, counters in `summary.link_traffic`), and
+  `tx_power_dbm` (given back to the driver with `txpower auto` at close). On a 100 Hz and
+  a 200 Hz stream both ends recorded about one CSI record per datagram (102.1 Hz and
+  203.2 Hz at the access point). The rate control picks the PPDU width per frame: the same
+  link gave 996-tone HE80 records in one run and 242/484-tone HE20/HE40 records in the
+  next, with 2×2 matrices when the sender used two streams. Pinning the rate instead (the
+  driver's per-station `fixed_rate`, HE80 two streams at MCS 3 and at MCS 0) cut delivery
+  to 2–4 Hz at −80 dBm, so it is not exposed.
+- **`[ap].ftm_responder`**. Adds `ftm_responder=1` to the hostapd configuration. A
+  monad03 AX210 ranged to the monad02 access point with `iw ... measurement ftm_request`
+  (raw RTT 151,911 and 154,700 ps at 8.27 m surveyed, uncalibrated). csid does not run
+  the initiator.
+- **CSI collector filters** (`[radio].frame_types`, `[radio].phy_filter`,
+  `[radio].width_filter`). PHY generation and width over `rate_n_flags` version 2, and
+  frame types by name (bit `(subtype << 2) | type` of the firmware's 64-bit map, as the
+  driver header describes it). On hardware `width_filter = 80` alone kept 3,636 of 3,637
+  records at HE80, and `phy_filter = "he"` (with `frame_types = ["qos-data"]`) removed
+  every 52-tone legacy record. `frame_types = ["beacon"]` alone did **not** isolate
+  beacons (HE data records fell from about 100 Hz to 6.2 Hz, legacy records were 0.85 Hz
+  against a 10 Hz beacon rate), so the frame-type mapping is unconfirmed.
+- **`csid regdom`**. Shows whether LAR is on, the country of the capture radio, and per
+  band the channels on which it may run an access point. `--set <CC>` sends
+  `IWL_MVM_VENDOR_CMD_SET_COUNTRY` (with `NLA_F_NESTED` on the vendor data, which kernel
+  6.8 requires and `iw vendor send` does not set). A country set this way is replayed by
+  the driver after a firmware restart, until reboot; a scan-learned country is not.
+- **Sidecar** `capture_mode` (all sessions), `link` (role, interface, managed, phy,
+  regulatory method, FTM responder, and read back from the radio: self-managed, country,
+  transmit power, power save, address, peer, rate) and `summary.link_traffic`.
 
 - **SCD4x CO2 / temperature / humidity recorder** (`env.rs`, `csid env-continuous`,
   `csid env-probe`). Reads a Sensirion SCD4x on Linux i2c-dev (`/dev/i2c-1`, address 0x62),
@@ -64,9 +134,60 @@ own changelog in `python/README.md`.
   in every older sidecar. Reason: arms that run one profile for 0.6 to 48 h rewrote `duration`
   in the deployed TOML before each run (`monad-knowledge`, 2026-11-02), so the file on the node
   no longer said what the profile declares.
+- **802.11bf-shaped sensing over a link** (`[sensing]`, `sensing.rs`, sidecar
+  `summary.sensing`). On an `ap` or `sta` session, one end is the initiator and the other
+  the responder: a setup request and response with a setup ID, paced instances with an
+  instance ID (SI2SR, and SR2SI back with `exchange = "both"`), and a termination, all as
+  UDP datagrams on the link. Each end writes `sensing.csv` (every datagram, host monotonic
+  and wall clock) and joins its CSI records from the peer to the received datagrams.
+  Measured on monad02 (AP) and monad03 (station),
+  ch149, 80 MHz HE, 100 Hz, 60 s, both directions: with the access point initiating, the
+  station labelled 5,913 of 6,020 peer records and the access point 5,946 of 6,052; with
+  the station initiating, 5,989 of 6,070 and 6,017 of 6,114. Of each end's received
+  datagrams, 10 to 48 had no CSI record. Of the other peer records, 50 to 66 per end fell
+  outside every window (other traffic, 52- and 242-tone at the access point, mostly 52-tone
+  at the station), and 31 to 43 per end were a second record inside one datagram's window
+  (mostly 242-tone at the access point, mostly 52-tone at the station; cause not
+  established). `summary.sensing.join` keeps the two apart by tone count. Not compliant
+  with IEEE 802.11bf: no NDP, no NDPA, no SIFS timing, which are firmware work on the
+  AX210. The record's own `mono_us` is not used for the join: on a link it is a firmware
+  timer that starts with the BSS (see `docs/configuration.md`, `[sensing]`).
+- **`SENSING` (TLV `0x30`): the label is in the capture** (`csiq` `SensingLabel`,
+  `tlv::T_SENSING`; Python `csiq.SensingLabel`; `csiq_fast` record tuple). The first code
+  of the range the spec reserved for 802.11bf, so no version bump: both reference readers
+  skip a label version they do not know, or a value shorter than 24 bytes, and keep the
+  record. csid labels each raw file as it exports it, every segment at seal and an
+  unsegmented session at close, reading the ledger forward through a byte cursor. Each
+  container's session block carries `sensing_labels` (TLV, version, segment, setup, the
+  join over its records, or the `error` that left it unlabelled), so a reader can tell
+  "not a sensing frame" from "this writer does not label". Every label also goes to
+  `sensing-labels.csv` (now with `segment` and `peer_tx_unix_ns`), and `csid export`
+  rebuilds the labels from it, so a re-derived container keeps them or says it lost
+  them. `summary.sensing` gains `files_labelled` and `files_failed`. On monad03 (station,
+  initiator, 200 s in four segments) and monad02 (access point, responder, unsegmented),
+  2026-12-02: every container's `0x30` count equalled its `sensing_labels.join.labelled`
+  and its rows in the label file (5,998, 6,014, 6,012 and 1,959 per segment; 19,165 in
+  the access point's one file), and no labelled record was missing from the label file.
+
+### Changed
+
+- **Collector filters are written on every session and reset on every exit**
+  (`debugfs.rs` `FilterResetGuard`, `engine.rs`); see the note at the top of this version.
+  On the default driver, a 30 s passive (`exp-chan-48`) and a 30 s inject
+  (`explore-illum-payload-00-tx`) bench on monad03 both passed, recorded
+  `filter.fingerprint = "no-filter"`, and left the knobs open.
 
 ### Fixed
 
+- **`MONO_US` is documented as what it is: a firmware timer, not host `CLOCK_MONOTONIC`.**
+  Documentation only (`docs/CSIQ-format-v1.md`, `csiq` `raw.rs`/`tlv.rs`/`record.rs`, the
+  Python reader); no byte on disk changes. The driver never writes header offset 200; the
+  firmware does. Measured 2026-12-02 on monad02/monad03: the zero is the creation of the
+  monitor interface, or the start of an access point's BSS, which an associated station
+  shares (AP and station agreed to 9 ms; two monitor sessions on one interface kept one
+  zero; the host had booted six hours earlier). Within one interface lifetime it still
+  survives a host clock step. Its zero moves on a reboot, an `iwlwifi` reload or a new
+  interface, and it must not be compared with a host monotonic stamp.
 - **`csid_burst.prom` parses again.** The writer repeated `# HELP`/`# TYPE` for
   `csid_burst_inj_rssi_sd_db` once per quantile. The textfile collector rejects a second HELP
   line for a family and drops the whole file, so no `csid_burst_*` series reached Mimir. Each

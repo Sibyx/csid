@@ -265,6 +265,90 @@ pub fn survey_cmd(interface: &str, json: bool) -> Result<()> {
     }
 }
 
+/// `(channel, frequency)` of every channel `iw phy <phy> channels` lists.
+pub fn parse_channel_list(channels_text: &str) -> Vec<(u32, u32)> {
+    channels_text
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim_start().strip_prefix("* ")?;
+            let freq = t
+                .split_whitespace()
+                .next()?
+                .split('.')
+                .next()?
+                .parse()
+                .ok()?;
+            let chan = t.split('[').nth(1)?.split(']').next()?.parse().ok()?;
+            Some((chan, freq))
+        })
+        .collect()
+}
+
+pub fn regdom_cmd(global: &GlobalConfig, interface: &str, set: Option<&str>) -> Result<()> {
+    let wiphy = crate::radio::phy_index(interface)?;
+    if let Some(alpha2) = set {
+        if alpha2.len() != 2 || !alpha2.chars().all(|c| c.is_ascii_uppercase()) {
+            anyhow::bail!("--set takes a two-letter country in capitals (got {alpha2:?})");
+        }
+        crate::source::set_country(&global.driver, interface, alpha2)?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!("country sent  : {alpha2} (vendor command, replayed by the driver until reboot)");
+    }
+    let lar = std::fs::read_to_string("/sys/module/iwlwifi/parameters/lar_disable")
+        .map(|s| s.trim().to_string());
+    println!("interface     : {interface} (phy{wiphy})");
+    match &lar {
+        Ok(v) => println!(
+            "lar_disable   : {v} ({})",
+            if v == "N" {
+                "LAR on: the firmware manages regulatory, an access point is possible"
+            } else {
+                "LAR bypass: fleet capture default, no 5 GHz access point"
+            }
+        ),
+        Err(_) => {
+            println!("lar_disable   : absent (iwlwifi without iax patch 0024, or not loaded)")
+        }
+    }
+    match crate::link::phy_regdom(wiphy) {
+        Some((true, country)) => println!("regulatory    : self-managed, country {country}"),
+        Some((false, country)) => println!("regulatory    : not self-managed, country {country}"),
+        None => println!("regulatory    : no section for phy{wiphy} (follows the global domain)"),
+    }
+    let channels = crate::util::run_opt("iw", &["phy", &format!("phy{wiphy}"), "channels"])
+        .unwrap_or_default();
+    // Channel numbers repeat between 2.4 GHz and 6 GHz, so each band is a line.
+    for (band, lo, hi) in [
+        ("2.4 GHz", 0u32, 3000u32),
+        ("5 GHz", 3000, 5925),
+        ("6 GHz", 5925, 8000),
+    ] {
+        let (mut open, mut closed) = (Vec::new(), Vec::new());
+        for (chan, freq) in parse_channel_list(&channels) {
+            if !(lo..hi).contains(&freq) {
+                continue;
+            }
+            match crate::link::channel_initiates(&channels, freq) {
+                Some(true) => open.push(chan.to_string()),
+                _ => closed.push(chan.to_string()),
+            }
+        }
+        if open.is_empty() && closed.is_empty() {
+            continue;
+        }
+        let list = |v: &[String]| {
+            if v.is_empty() {
+                "-".to_string()
+            } else {
+                v.join(" ")
+            }
+        };
+        println!("{band:<8} AP possible : {}", list(&open));
+        println!("{band:<8} NO-IR/radar : {}", list(&closed));
+    }
+    Ok(())
+}
+
 pub fn doctor(global: &GlobalConfig, interface: &str) -> Result<()> {
     let mut failures = 0;
 
@@ -771,6 +855,18 @@ fn worse_of(a: Verdict, b: Verdict) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `iw phy phy1 channels`, monad02, 2026-12-02 (iw 6.7).
+    #[test]
+    fn the_channel_list_is_read_with_its_frequencies() {
+        let text = "Band 1:\n\t* 2412 MHz [1] \n\t  Maximum TX power: 22.0 dBm\n\
+Band 2:\n\t* 5180 MHz [36] \n\t  No IR\n\t* 5745 MHz [149] \n\t  Channel widths: 20MHz\n\
+Band 4:\n\t* 5955 MHz [1] \n";
+        assert_eq!(
+            parse_channel_list(text),
+            vec![(1, 2412), (36, 5180), (149, 5745), (1, 5955)]
+        );
+    }
 
     /// monad02's real state on 2026-07-28, rendered the way the scrape sees it.
     #[test]

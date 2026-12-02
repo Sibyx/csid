@@ -71,8 +71,10 @@ from .reader import (
     CsiRecord,
     FtmUnwrapper,
     PhyLabel,
+    SensingLabel,
     decode_bw_antsel,
     decode_live,
+    decode_sensing,
     ftm_to_seconds,
     parse_raw_record,
     read_csiq,
@@ -135,6 +137,7 @@ __all__ = [
     "NumpyUnavailable",
     "PhyLabel",
     "Radio",
+    "SensingLabel",
     "Session",
     "Summary",
     "TruncatedCapture",
@@ -144,6 +147,7 @@ __all__ = [
     "bandwidth_mhz",
     "decode_bw_antsel",
     "decode_live",
+    "decode_sensing",
     "ftm_to_seconds",
     "is_own_transmission",
     "parse_raw_record",
@@ -152,4 +156,4 @@ __all__ = [
     "tone_spacing_khz",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

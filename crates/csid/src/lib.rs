@@ -28,6 +28,7 @@
 //! | [`rawsock`] | Linux | The one `AF_PACKET` receive socket the two rows above share |
 //! | [`engine`], [`sinks`], [`notify`] | Linux | Session orchestration, the two sinks, `sd_notify` |
 //! | [`segment`] | any | Rotating a long capture into session-shaped segments that sync and prune while it runs |
+//! | [`sensing`] | any | 802.11bf-shaped sensing over an associated link: setup, paced instances, termination, and the close-time label join |
 //! | [`thermal`] | Linux (Pi) | Die temperature and the firmware throttle word — what qualifies a node for a long run |
 //! | [`env`] | any (bus: Linux i2c-dev) | SCD4x CO₂ / T / RH on I²C, sealed rotating segments, the textfile metrics |
 //! | [`marker`] | any | Block markers stamped in native `unix_ts_ns` — the boundary reference |
@@ -57,12 +58,14 @@ pub mod export;
 pub mod fleet;
 pub mod hci;
 pub mod inject;
+pub mod link;
 pub mod marker;
 pub mod nodestate;
 pub mod notify;
 pub mod radio;
 pub mod rawsock;
 pub mod segment;
+pub mod sensing;
 pub mod session_quality;
 pub mod sidecar;
 pub mod sinks;

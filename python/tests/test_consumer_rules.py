@@ -306,6 +306,34 @@ def test_unknown_type_codes_are_skipped(tmp_path):
         assert next(cap.records()).ftm == 7
 
 
+def _sensing_value(version: int = 1) -> bytes:
+    import struct as _s
+
+    # version, kind=SR2SI, setup 5324, offset -67 us, instance 9724, peer tx ns
+    return _s.pack("<BBHiQQ", version, 4, 5324, -67, 9724, 1_796_234_855_500_000_000)
+
+
+def test_a_sensing_label_is_read(tmp_path):
+    path = write(tmp_path, container([record(sensing=_sensing_value()), record()]))
+    with Capture.open(path) as cap:
+        labelled, plain = list(cap.records())
+    assert labelled.sensing is not None
+    assert labelled.sensing.kind_name == "sr2si"
+    assert (labelled.sensing.setup_id, labelled.sensing.instance_id) == (5324, 9724)
+    assert labelled.sensing.offset_us == -67
+    assert labelled.sensing.peer_tx_unix_ns == 1_796_234_855_500_000_000
+    assert plain.sensing is None
+
+
+def test_an_unknown_sensing_version_is_skipped_not_fatal(tmp_path):
+    """A later label version must not cost the record or guess a layout."""
+    path = write(tmp_path, container([record(ftm=9, sensing=_sensing_value(version=2))]))
+    with Capture.open(path) as cap:
+        rec = next(cap.records())
+    assert rec.ftm == 9
+    assert rec.sensing is None
+
+
 # -- Envelope, streams, and repeat reads ---------------------------------------
 
 

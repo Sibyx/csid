@@ -252,6 +252,146 @@ pub struct ExperimentConfig {
     /// Only read when `capture.mode = "sta"`.
     #[serde(default)]
     pub sta: StaConfig,
+    /// Only read when `capture.mode = "ap"`.
+    #[serde(default)]
+    pub ap: ApConfig,
+    /// Address and paced traffic of an associated capture (`sta` or `ap`).
+    #[serde(default)]
+    pub link: LinkConfig,
+    /// 802.11bf-shaped sensing over the link (`sta` or `ap`). Off unless
+    /// `enabled = true`.
+    #[serde(default)]
+    pub sensing: SensingConfig,
+}
+
+/// 802.11bf-shaped sensing over an associated link: a measurement setup,
+/// paced measurement instances, a termination, and a label for every CSI
+/// record that belongs to an instance. See [`crate::sensing`].
+///
+/// One end is the `initiator`, the other the `responder`. Either the access
+/// point or the station may initiate. The responder learns the rate and the
+/// exchange from the setup request, so its own `rate_hz` and `exchange` are
+/// not read.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SensingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// `initiator` or `responder`.
+    #[serde(default = "default_sensing_role")]
+    pub role: String,
+    /// `si2sr` (initiator → responder only) or `both` (the responder sounds
+    /// back after each instance). Initiator only.
+    #[serde(default = "default_sensing_exchange")]
+    pub exchange: String,
+    /// Measurement instances per second. Initiator only.
+    #[serde(default = "default_sensing_rate")]
+    pub rate_hz: u32,
+    /// UDP payload of every sensing datagram, header included.
+    #[serde(default = "default_link_payload")]
+    pub payload_bytes: usize,
+    /// UDP port on both ends.
+    #[serde(default = "default_sensing_port")]
+    pub port: u16,
+    /// How long the initiator repeats its setup request before it gives up.
+    #[serde(default = "default_sensing_setup_timeout")]
+    pub setup_timeout_s: u64,
+    /// Half-width of the label join's acceptance window, in µs, around the
+    /// median delay between a CSI record and its datagram reaching the socket.
+    #[serde(default = "default_sensing_window")]
+    pub join_window_us: u64,
+}
+
+fn default_sensing_role() -> String {
+    "responder".into()
+}
+fn default_sensing_exchange() -> String {
+    "both".into()
+}
+fn default_sensing_rate() -> u32 {
+    100
+}
+fn default_sensing_port() -> u16 {
+    4950
+}
+fn default_sensing_setup_timeout() -> u64 {
+    60
+}
+fn default_sensing_window() -> u64 {
+    2000
+}
+
+impl Default for SensingConfig {
+    fn default() -> Self {
+        SensingConfig {
+            enabled: false,
+            role: default_sensing_role(),
+            exchange: default_sensing_exchange(),
+            rate_hz: default_sensing_rate(),
+            payload_bytes: default_link_payload(),
+            port: default_sensing_port(),
+            setup_timeout_s: default_sensing_setup_timeout(),
+            join_window_us: default_sensing_window(),
+        }
+    }
+}
+
+impl SensingConfig {
+    /// Checks that need the link block beside this one.
+    pub fn validate(&self, link: &LinkConfig) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if link.address.is_empty() || link.peer.is_empty() {
+            anyhow::bail!("sensing.enabled needs link.address and link.peer");
+        }
+        if link.traffic_hz > 0 {
+            anyhow::bail!(
+                "sensing.enabled needs link.traffic_hz = 0: the sensing instances are the paced \
+                 stream, and a second stream would put unlabelled frames between them"
+            );
+        }
+        match self.role.as_str() {
+            "initiator" | "responder" => {}
+            other => anyhow::bail!("sensing.role must be initiator or responder (got {other:?})"),
+        }
+        if crate::sensing::Exchange::parse(&self.exchange).is_none() {
+            anyhow::bail!(
+                "sensing.exchange must be si2sr or both (got {:?})",
+                self.exchange
+            );
+        }
+        if !(1..=500).contains(&self.rate_hz) {
+            anyhow::bail!("sensing.rate_hz must be 1..=500 (got {})", self.rate_hz);
+        }
+        if !(crate::sensing::HEADER_LEN..=1400).contains(&self.payload_bytes) {
+            anyhow::bail!(
+                "sensing.payload_bytes must be {}..=1400 (got {})",
+                crate::sensing::HEADER_LEN,
+                self.payload_bytes
+            );
+        }
+        if self.port == 0 {
+            anyhow::bail!("sensing.port must not be 0");
+        }
+        if !(1..=600).contains(&self.setup_timeout_s) {
+            anyhow::bail!(
+                "sensing.setup_timeout_s must be 1..=600 (got {})",
+                self.setup_timeout_s
+            );
+        }
+        // A window wider than half an instance period would let one record
+        // reach the datagram of the next instance.
+        let half_period_us = 500_000 / u64::from(self.rate_hz);
+        if self.join_window_us == 0 || self.join_window_us >= half_period_us {
+            anyhow::bail!(
+                "sensing.join_window_us must be 1..{half_period_us} at {} Hz (got {})",
+                self.rate_hz,
+                self.join_window_us
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Frame census — who is on the air, from the raw 802.11 header, for the
@@ -391,6 +531,27 @@ pub struct StaConfig {
     /// Refuse a link to any other BSSID. Empty accepts whatever is associated.
     #[serde(default)]
     pub bssid: String,
+    /// `true`: csid associates the capture interface itself. It runs its own
+    /// `wpa_supplicant` on `[radio].interface` for the length of the session,
+    /// with `ssid`, `passphrase` and the frequency of `[radio].channel`, and
+    /// stops it at close. Default `false`: the supplicant is the operator's.
+    #[serde(default)]
+    pub manage: bool,
+    /// WPA2 passphrase for a managed association (8..=63 characters). Kept
+    /// out of the sidecar.
+    #[serde(default, skip_serializing)]
+    pub passphrase: String,
+    /// 802.11 power save on a managed association. Default `false` (off).
+    ///
+    /// One PPDU is one CSI record at the access point. Measured 2026-12-02,
+    /// monad03 to monad02, ch149 80 MHz HE, 20 s of 100 datagrams per second
+    /// inside a 45 s access-point session (whole-session counts, n = 1): with
+    /// the kernel's default (on) the access point recorded 408 CSI records
+    /// for 2,014 datagrams; with power save off it recorded 2,146 for 2,013.
+    /// That is consistent with power save batching the station's frames into
+    /// fewer, larger PPDUs.
+    #[serde(default)]
+    pub power_save: bool,
 }
 
 fn default_sta_require_assoc() -> bool {
@@ -403,8 +564,363 @@ impl Default for StaConfig {
             require_assoc: default_sta_require_assoc(),
             ssid: String::new(),
             bssid: String::new(),
+            manage: false,
+            passphrase: String::new(),
+            power_save: false,
         }
     }
+}
+
+/// Access-point capture (`capture.mode = "ap"`): CSI from the frames the
+/// stations of this node's own access point send it.
+///
+/// The AX210 runs an access point on 5 GHz only when its firmware holds a
+/// country that permits initiating radiation on the channel. Three facts,
+/// measured on monad02 on 2026-12-02 (firmware 78, iax patch 0024,
+/// `lar_disable=0`), shape this block:
+///
+/// 1. After a firmware start every 5 GHz channel is NO-IR. The firmware
+///    learns the country from a scan (`regulatory = "scan"`) or is told it
+///    (`regulatory = "country"`).
+/// 2. The firmware restarts when the last interface of the radio goes down.
+///    A scan-learned country is lost then; a country set with the vendor
+///    command is replayed by the driver. So the station interface
+///    `[radio].interface` stays up for the whole session and the access point
+///    runs on a second interface, `[ap].interface`.
+/// 3. `hostapd` on the station interface itself cycles it, and with a
+///    scan-learned country the channel is NO-IR again before the first beacon.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApConfig {
+    /// `true`: csid creates the AP interface, warms the regulatory state up,
+    /// runs `hostapd` for the length of the session and stops it at close.
+    /// Default `false`: an access point already runs on `interface`, and
+    /// csid only observes it.
+    #[serde(default)]
+    pub manage: bool,
+    /// The access-point interface on the same radio as `[radio].interface`.
+    #[serde(default = "default_ap_interface")]
+    pub interface: String,
+    /// Network name. Required when `manage = true`. In observe mode a
+    /// non-empty value refuses an access point with any other name.
+    #[serde(default)]
+    pub ssid: String,
+    /// WPA2 passphrase (8..=63 characters). Kept out of the sidecar.
+    #[serde(default, skip_serializing)]
+    pub passphrase: String,
+    /// Highest PHY generation the access point offers: `ht`, `vht` or `he`.
+    #[serde(default = "default_ap_phy")]
+    pub phy: String,
+    /// How the firmware gets its country: `scan` (scan on the station
+    /// interface until the channel loses NO-IR), `country` (send `country`
+    /// with the vendor command, then check the channel) or `none` (check only).
+    #[serde(default = "default_ap_regulatory")]
+    pub regulatory: String,
+    /// Two-letter country for `regulatory = "country"`.
+    #[serde(default)]
+    pub country: String,
+    /// How long the regulatory warm-up may take before the session fails.
+    #[serde(default = "default_ap_warmup_s")]
+    pub warmup_timeout_s: u64,
+    /// Answer 802.11mc FTM requests (`ftm_responder=1` in hostapd). Default
+    /// `false`. On 2026-12-02 a station AX210 ranged to an AX210 access point
+    /// with it (`iw dev <if> measurement ftm_request`); csid records CSI only
+    /// and does not run the initiator.
+    #[serde(default)]
+    pub ftm_responder: bool,
+}
+
+fn default_ap_interface() -> String {
+    "ap0".to_string()
+}
+fn default_ap_phy() -> String {
+    "he".to_string()
+}
+fn default_ap_regulatory() -> String {
+    "scan".to_string()
+}
+fn default_ap_warmup_s() -> u64 {
+    45
+}
+
+impl Default for ApConfig {
+    fn default() -> Self {
+        ApConfig {
+            manage: false,
+            interface: default_ap_interface(),
+            ssid: String::new(),
+            passphrase: String::new(),
+            phy: default_ap_phy(),
+            regulatory: default_ap_regulatory(),
+            country: String::new(),
+            warmup_timeout_s: default_ap_warmup_s(),
+            ftm_responder: false,
+        }
+    }
+}
+
+/// The IP side of an associated capture (`sta` or `ap`): an address on the
+/// link interface and a paced stream of datagrams to the peer.
+///
+/// An associated link carries CSI only for frames that are on the air, and an
+/// idle link carries beacons and little else. The paced stream is what the
+/// monitor-mode injector is to a `passive`/`inject` pair: it sets the frame
+/// rate. The frames are ordinary QoS data frames, so the rate control of the
+/// link picks their PHY and their width, up to the negotiated one. That is
+/// the only way to get HE CSI at 80 MHz (996 tones) out of this radio pair,
+/// but the width follows the link margin and is not commanded. Run the stream
+/// on both ends to get CSI in both directions.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkConfig {
+    /// Address in CIDR form to put on the link interface for the session
+    /// (e.g. `192.168.77.1/24`). Empty leaves addressing alone.
+    #[serde(default)]
+    pub address: String,
+    /// IPv4 address of the other end. Required when `traffic_hz > 0`.
+    #[serde(default)]
+    pub peer: String,
+    /// Datagrams per second to `peer` (UDP, discard port 9). `0` = no stream.
+    #[serde(default)]
+    pub traffic_hz: u32,
+    /// UDP payload size in bytes.
+    #[serde(default = "default_link_payload")]
+    pub payload_bytes: usize,
+    /// Fixed transmit power of the link interface in dBm, set after the link
+    /// is up. `None` leaves the driver's choice.
+    ///
+    /// Set it on both ends. The AX210 firmware lists 22 dBm for every 5 GHz
+    /// channel, and the regulatory database of the kernel allows 13 dBm in SK
+    /// on 5725-5875 MHz (channels 149-165). The firmware limit is not the
+    /// legal one.
+    #[serde(default)]
+    pub tx_power_dbm: Option<u32>,
+}
+
+fn default_link_payload() -> usize {
+    200
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        LinkConfig {
+            address: String::new(),
+            peer: String::new(),
+            traffic_hz: 0,
+            payload_bytes: default_link_payload(),
+            tx_power_dbm: None,
+        }
+    }
+}
+
+fn validate_passphrase(field: &str, p: &str) -> Result<()> {
+    if !(8..=63).contains(&p.len()) || !p.is_ascii() || p.contains('"') || p.contains('\n') {
+        anyhow::bail!("{field} must be 8..=63 ASCII characters with no quote or newline");
+    }
+    Ok(())
+}
+
+fn validate_ssid(field: &str, s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 32 || !s.is_ascii() || s.contains('"') || s.contains('\n') {
+        anyhow::bail!("{field} must be 1..=32 ASCII characters with no quote or newline");
+    }
+    Ok(())
+}
+
+fn is_iface_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+impl ApConfig {
+    pub fn validate(&self, radio_interface: &str) -> Result<()> {
+        if !is_iface_name(&self.interface) {
+            anyhow::bail!("ap.interface {:?} is not an interface name", self.interface);
+        }
+        if self.interface == radio_interface {
+            anyhow::bail!(
+                "ap.interface must differ from radio.interface ({radio_interface}): hostapd \
+                 cycles the interface it runs on and the firmware restarts; a scan-learned \
+                 country is lost and the channel is NO-IR again before the first beacon"
+            );
+        }
+        if !self.manage {
+            return Ok(());
+        }
+        validate_ssid("ap.ssid", &self.ssid)?;
+        validate_passphrase("ap.passphrase", &self.passphrase)?;
+        if !matches!(self.phy.as_str(), "ht" | "vht" | "he") {
+            anyhow::bail!("ap.phy must be ht, vht or he (got {:?})", self.phy);
+        }
+        match self.regulatory.as_str() {
+            "scan" | "none" => {}
+            "country" => {
+                if self.country.len() != 2 || !self.country.chars().all(|c| c.is_ascii_uppercase())
+                {
+                    anyhow::bail!(
+                        "ap.regulatory = \"country\" needs ap.country as two capital letters \
+                         (got {:?})",
+                        self.country
+                    );
+                }
+            }
+            other => anyhow::bail!("ap.regulatory must be scan, country or none (got {other:?})"),
+        }
+        if !(5..=300).contains(&self.warmup_timeout_s) {
+            anyhow::bail!(
+                "ap.warmup_timeout_s must be 5..=300 (got {})",
+                self.warmup_timeout_s
+            );
+        }
+        Ok(())
+    }
+}
+
+impl LinkConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.address.is_empty() {
+            let (ip, prefix) = self.address.split_once('/').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "link.address {:?} must be CIDR, e.g. 192.168.77.1/24",
+                    self.address
+                )
+            })?;
+            if ip.parse::<std::net::Ipv4Addr>().is_err()
+                || !prefix.parse::<u8>().is_ok_and(|p| (8..=30).contains(&p))
+            {
+                anyhow::bail!(
+                    "link.address {:?} is not an IPv4 CIDR with a /8../30 prefix",
+                    self.address
+                );
+            }
+        }
+        if !self.peer.is_empty() && self.peer.parse::<std::net::Ipv4Addr>().is_err() {
+            anyhow::bail!("link.peer {:?} is not an IPv4 address", self.peer);
+        }
+        if let Some(p) = self.tx_power_dbm {
+            if p > 30 {
+                anyhow::bail!("link.tx_power_dbm must be 0..=30 (got {p})");
+            }
+        }
+        if self.traffic_hz > 0 {
+            if self.traffic_hz > 2000 {
+                anyhow::bail!("link.traffic_hz must be 0..=2000 (got {})", self.traffic_hz);
+            }
+            if self.peer.is_empty() {
+                anyhow::bail!("link.traffic_hz > 0 needs link.peer");
+            }
+            if self.address.is_empty() {
+                anyhow::bail!(
+                    "link.traffic_hz > 0 needs link.address: without an address on the link \
+                     interface the datagrams leave through the management radio"
+                );
+            }
+            if !(16..=1400).contains(&self.payload_bytes) {
+                anyhow::bail!(
+                    "link.payload_bytes must be 16..=1400 (got {})",
+                    self.payload_bytes
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bit index of one 802.11 frame type in the firmware's CSI frame-type
+/// bitmap: `(subtype << 2) | type`, the low six bits of the frame-control
+/// field shifted right by two, as the header comment describes it
+/// (`fw/api/datapath.h`, `iwl_channel_estimation_cfg.frame_types`).
+///
+/// **The mapping is not confirmed on hardware.** On 2026-12-02 (monad03,
+/// station on an AX210 access point) `["beacon"]` alone cut the HE data
+/// records from the access point from about 100 Hz to 6.2 Hz, but did not
+/// remove them, and gave 0.85 Hz of legacy records against a 10 Hz beacon
+/// rate. A filter built from these names selects something, and not
+/// exactly the named types.
+pub fn frame_type_bit(name: &str) -> Option<u32> {
+    // (type, subtype): management = 0, control = 1, data = 2.
+    let (ty, subtype): (u32, u32) = match name {
+        "assoc-req" => (0, 0),
+        "assoc-resp" => (0, 1),
+        "probe-req" => (0, 4),
+        "probe-resp" => (0, 5),
+        "beacon" => (0, 8),
+        "disassoc" => (0, 10),
+        "auth" => (0, 11),
+        "deauth" => (0, 12),
+        "action" => (0, 13),
+        "action-noack" => (0, 14),
+        "trigger" => (1, 2),
+        "bf-report-poll" => (1, 4),
+        "ndpa" => (1, 5),
+        "block-ack-req" => (1, 8),
+        "block-ack" => (1, 9),
+        "ps-poll" => (1, 10),
+        "rts" => (1, 11),
+        "cts" => (1, 12),
+        "ack" => (1, 13),
+        "data" => (2, 0),
+        "null" => (2, 4),
+        "qos-data" => (2, 8),
+        "qos-null" => (2, 12),
+        _ => return None,
+    };
+    Some((subtype << 2) | ty)
+}
+
+/// The frame-type bitmap for a list of names. An empty list is "every type".
+pub fn frame_type_mask(names: &[String]) -> Result<u64> {
+    if names.is_empty() {
+        return Ok(u64::MAX);
+    }
+    let mut mask = 0u64;
+    for n in names {
+        let bit = frame_type_bit(n).ok_or_else(|| {
+            anyhow::anyhow!(
+                "radio.frame_types: {n:?} is not a frame type this build names \
+                 (e.g. \"qos-data\", \"data\", \"beacon\", \"ack\", \"ndpa\", \"action-noack\")"
+            )
+        })?;
+        mask |= 1u64 << bit;
+    }
+    Ok(mask)
+}
+
+/// `(mask, value)` over the firmware's `rate_n_flags` word (version 2 layout,
+/// `fw/api/rs.h`): bits 10..8 are the modulation type, bits 13..11 the channel
+/// width. Empty `phy` and no `width` give `(0, 0)`, which matches every frame.
+pub fn rate_filter(phy: &str, width_mhz: Option<u32>) -> Result<(u32, u32)> {
+    let mut mask = 0u32;
+    let mut value = 0u32;
+    if !phy.is_empty() {
+        let m = match phy {
+            "cck" => 0,
+            "legacy" => 1,
+            "ht" => 2,
+            "vht" => 3,
+            "he" => 4,
+            "eht" => 5,
+            other => anyhow::bail!(
+                "radio.phy_filter {other:?} is not one of cck, legacy, ht, vht, he, eht"
+            ),
+        };
+        mask |= 0x7 << 8;
+        value |= m << 8;
+    }
+    if let Some(w) = width_mhz {
+        let b = match w {
+            20 => 0,
+            40 => 1,
+            80 => 2,
+            160 => 3,
+            other => anyhow::bail!("radio.width_filter {other} is not one of 20, 40, 80, 160"),
+        };
+        mask |= 0x7 << 11;
+        value |= b << 11;
+    }
+    Ok((mask, value))
 }
 
 /// Radio / monitor-interface configuration.
@@ -430,6 +946,18 @@ pub struct RadioConfig {
     /// Optional source-MAC allowlist (`csi_addresses` debugfs knob).
     #[serde(default)]
     pub mac_filter: Vec<String>,
+    /// Frame types the firmware collects CSI for, by name (see
+    /// [`frame_type_bit`], whose mapping is not confirmed on hardware).
+    /// Empty collects every type.
+    #[serde(default)]
+    pub frame_types: Vec<String>,
+    /// Collect CSI only for frames of this PHY generation: `cck`, `legacy`,
+    /// `ht`, `vht`, `he` or `eht`. Empty collects every PHY.
+    #[serde(default)]
+    pub phy_filter: String,
+    /// Collect CSI only for frames of this width in MHz (20, 40, 80, 160).
+    #[serde(default)]
+    pub width_filter: Option<u32>,
 }
 
 fn default_monitor() -> String {
@@ -604,10 +1132,14 @@ pub struct InjectConfig {
     /// The reason it is needed: `zhang2025_72c4` (IEEE Sensors Journal) reports
     /// injecting every CSI type including HE 160 MHz on this NIC, using this
     /// driver — `github.com/fflq/iax`, which is the tree we build. Our 2026-08-29
-    /// bench found all three HE words refused on 5 GHz. One difference is known:
-    /// that paper disables the LAR flags to unlock 5 GHz AP mode and we do not.
-    /// Another is untested: their monitor-mode work is on channel 4, i.e.
-    /// 2.4 GHz, and we have never attempted an HE word below 5 GHz.
+    /// bench found all three HE words refused on 5 GHz. One difference was
+    /// known: that paper's tree reports LAR as unsupported and so does the
+    /// fleet's default driver, but the paper's claim of 5 GHz AP mode never
+    /// held for us on firmware 78. Since iax patch 0024 (2026-12-02) LAR can be
+    /// turned back on (`lar_disable=0`), which makes a 5 GHz access point work;
+    /// whether it changes the refusal of HE injection words is untested.
+    /// Another difference is untested too: their monitor-mode work is on
+    /// channel 4, i.e. 2.4 GHz, and we have never attempted an HE word below 5 GHz.
     ///
     /// Any profile setting this MUST be named `explore-*`, because a session is
     /// named after its profile and a deliberate probe of a known-refused
@@ -1242,11 +1774,26 @@ impl ExperimentConfig {
         self.experiment.as_deref().unwrap_or("session")
     }
 
+    /// `sta` and `ap`: the capture runs on a link, not on a monitor interface.
+    pub fn is_associated(&self) -> bool {
+        matches!(self.capture.mode.as_str(), "sta" | "ap")
+    }
+
+    /// The interface whose link an associated capture observes.
+    pub fn link_interface(&self) -> &str {
+        if self.capture.mode == "ap" {
+            &self.ap.interface
+        } else {
+            &self.radio.interface
+        }
+    }
+
     /// Validate everything checkable without touching hardware.
     pub fn validate(&self) -> Result<()> {
         // In STA mode the link owns the channel and the width, so the radio
         // block's channel is not read and must not be validated as a tune.
-        if self.capture.mode == "sta" {
+        if self.is_associated() {
+            let mode = self.capture.mode.as_str();
             if self.radio.interface.is_empty() {
                 anyhow::bail!("radio.interface must be set");
             }
@@ -1256,14 +1803,61 @@ impl ExperimentConfig {
             // Every sibling that reads raw 802.11 frames needs the monitor
             // interface, which an associated capture does not create.
             if self.timesync.enabled {
-                anyhow::bail!("timesync.enabled is not available with capture.mode = \"sta\" (no monitor interface)");
+                anyhow::bail!("timesync.enabled is not available with capture.mode = \"{mode}\" (no monitor interface)");
             }
             if self.census.enabled {
-                anyhow::bail!("census.enabled is not available with capture.mode = \"sta\" (no monitor interface)");
+                anyhow::bail!("census.enabled is not available with capture.mode = \"{mode}\" (no monitor interface)");
+            }
+            // A managed link is commanded, so its channel must be a real tune.
+            let managed = (mode == "sta" && self.sta.manage) || (mode == "ap" && self.ap.manage);
+            if managed {
+                caps::validate_radio(&self.radio)?;
+            }
+            if mode == "sta" && self.sta.manage {
+                if self.sta.ssid.is_empty() {
+                    anyhow::bail!("sta.manage = true needs sta.ssid");
+                }
+                validate_passphrase("sta.passphrase", &self.sta.passphrase)?;
+            }
+            if mode == "ap" {
+                self.ap.validate(&self.radio.interface)?;
+            }
+            self.link.validate()?;
+            self.sensing.validate(&self.link)?;
+            // An unsegmented session labels its one raw file at close and holds
+            // that file's peer records and ledger window in memory: about 40 B a
+            // record, 100 records a second. Bounded at an hour (~15 MB); a longer
+            // or open-ended sensing session must rotate, so each segment is
+            // labelled as it seals and a 2 GB node never meets a 48-hour join at
+            // teardown (the 2026-08-17 OOM class).
+            if self.sensing.enabled && self.capture.segment_duration.is_none() {
+                let bound = Duration::from_secs(3600);
+                match self.capture.duration {
+                    Some(d) if d <= bound => {}
+                    _ => anyhow::bail!(
+                        "[sensing] on a session longer than 1h (or with no capture.duration) needs \
+                         capture.segment_duration: labels are joined per raw file, and one file \
+                         that long is joined in memory at teardown"
+                    ),
+                }
             }
         } else {
             caps::validate_radio(&self.radio)?;
+            if self.sensing.enabled {
+                anyhow::bail!(
+                    "[sensing] runs over a link: it needs capture.mode = \"sta\" or \"ap\" (got {:?})",
+                    self.capture.mode
+                );
+            }
+            if self.link.traffic_hz > 0 || !self.link.address.is_empty() {
+                anyhow::bail!(
+                    "[link] is only read with capture.mode = \"sta\" or \"ap\" (got {:?})",
+                    self.capture.mode
+                );
+            }
         }
+        frame_type_mask(&self.radio.frame_types)?;
+        rate_filter(&self.radio.phy_filter, self.radio.width_filter)?;
         self.census.validate()?;
         self.survey
             .validate(&self.radio.interface, &self.radio.monitor)?;
@@ -1321,7 +1915,7 @@ impl ExperimentConfig {
         }
 
         match self.capture.mode.as_str() {
-            "passive" | "sta" => {}
+            "passive" | "sta" | "ap" => {}
             "inject" => {
                 let inj = &self.inject;
                 if inj.rate_hz == 0 || inj.rate_hz > 1000 {
@@ -1898,5 +2492,146 @@ monad04 = "monad.local"
         cfg.capture.mode = "passive".to_string();
         cfg.inject.monitor_tx_rate = 0x5400;
         cfg.validate().unwrap();
+    }
+}
+
+/// csid 0.5.0: the CSI collector filters and the associated-capture blocks.
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    /// The profile csid 0.5.0 ran as the access point on monad02, 2026-12-02.
+    const AP80: &str = r#"
+experiment = "aptest-ap80"
+[radio]
+interface = "wlp1s0"
+channel   = 149
+width     = "80MHz"
+[capture]
+mode = "ap"
+[ap]
+manage     = true
+interface  = "ap0"
+ssid       = "monad-ap-test"
+passphrase = "monad-ap-test-5ghz-20261202"
+regulatory = "country"
+country    = "SK"
+[link]
+address      = "192.168.77.1/24"
+peer         = "192.168.77.2"
+traffic_hz   = 100
+tx_power_dbm = 13
+"#;
+
+    #[test]
+    fn the_tested_access_point_profile_is_valid() {
+        let cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.is_associated());
+        assert_eq!(cfg.link_interface(), "ap0");
+        assert_eq!(cfg.ap.phy, "he", "HE is the default offer");
+    }
+
+    #[test]
+    fn the_access_point_may_not_share_the_station_interface() {
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.ap.interface = "wlp1s0".into();
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("must differ"), "{e}");
+    }
+
+    #[test]
+    fn a_managed_access_point_needs_name_and_passphrase() {
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.ap.passphrase = "short".into();
+        assert!(cfg.validate().is_err());
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.ap.ssid = String::new();
+        assert!(cfg.validate().is_err());
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.ap.country = "sk".into();
+        assert!(cfg.validate().is_err(), "a country is two capitals");
+    }
+
+    /// A passphrase never reaches the sidecar, which serialises the config.
+    #[test]
+    fn passphrases_are_not_serialised() {
+        let cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("monad-ap-test-5ghz"), "{text}");
+    }
+
+    #[test]
+    fn link_traffic_needs_a_peer_and_an_address() {
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.link.peer = String::new();
+        assert!(cfg.validate().is_err());
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.link.address = String::new();
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("management radio"), "{e}");
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.link.address = "192.168.77.1".into();
+        assert!(cfg.validate().is_err(), "an address without a prefix");
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.link.tx_power_dbm = Some(31);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn a_link_block_on_a_monitor_capture_is_refused() {
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.capture.mode = "passive".into();
+        cfg.radio.width = caps::WidthCfg::Ht20;
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("[link]"), "{e}");
+    }
+
+    #[test]
+    fn a_managed_station_needs_ssid_and_passphrase() {
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.capture.mode = "sta".into();
+        cfg.sta.manage = true;
+        assert!(cfg.validate().is_err());
+        cfg.sta.ssid = "monad-ap-test".into();
+        cfg.sta.passphrase = "monad-ap-test-5ghz-20261202".into();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.link_interface(), "wlp1s0");
+        assert!(!cfg.sta.power_save, "power save is off unless asked");
+    }
+
+    /// Bit = (subtype << 2) | type, the frame-control layout.
+    #[test]
+    fn frame_type_bits_follow_the_frame_control_field() {
+        assert_eq!(frame_type_bit("beacon"), Some(32)); // mgmt 0, subtype 8
+        assert_eq!(frame_type_bit("qos-data"), Some(34)); // data 2, subtype 8
+        assert_eq!(frame_type_bit("ack"), Some(53)); // ctrl 1, subtype 13
+        assert_eq!(frame_type_bit("data"), Some(2));
+        assert_eq!(frame_type_bit("bogus"), None);
+    }
+
+    #[test]
+    fn an_empty_frame_type_list_collects_everything() {
+        assert_eq!(frame_type_mask(&[]).unwrap(), u64::MAX);
+        let m = frame_type_mask(&["qos-data".into(), "data".into()]).unwrap();
+        assert_eq!(m, (1 << 34) | (1 << 2));
+        assert!(frame_type_mask(&["nope".into()]).is_err());
+    }
+
+    /// rate_n_flags version 2: modulation in bits 10..8, width in 13..11.
+    /// `0x4100` (legacy, 20 MHz) and `0xd300` (VHT, 80 MHz) are words the
+    /// fleet already writes to `monitor_tx_rate`; a filter must match them.
+    #[test]
+    fn the_rate_filter_matches_known_rate_words() {
+        assert_eq!(rate_filter("", None).unwrap(), (0, 0));
+        let (m, v) = rate_filter("legacy", Some(20)).unwrap();
+        assert_eq!(0x4100 & m, v);
+        let (m, v) = rate_filter("vht", Some(80)).unwrap();
+        assert_eq!(0xd300 & m, v);
+        assert_ne!(0x4100 & m, v);
+        let (m, v) = rate_filter("he", None).unwrap();
+        assert_eq!((m, v), (0x700, 0x400));
+        assert!(rate_filter("ofdm", None).is_err());
+        assert!(rate_filter("", Some(30)).is_err());
     }
 }

@@ -145,7 +145,15 @@ impl Sealer {
 /// Sealing runs off the durable thread on purpose. A CSIQ export walks the
 /// whole segment and at high rates that is seconds of work — doing it inline
 /// would stall the writer and push the backlog into the durable channel.
-pub fn spawn(template: Sidecar, cfg: ExperimentConfig) -> Result<Sealer> {
+///
+/// `labeler` is present on a `[sensing]` session: each segment's records are
+/// joined to the sensing ledger as the segment seals, so its container carries
+/// `SENSING` (TLV `0x30`) and its sidecar the `sensing_labels` group.
+pub fn spawn(
+    template: Sidecar,
+    cfg: ExperimentConfig,
+    labeler: Option<crate::sensing::Labeler>,
+) -> Result<Sealer> {
     let (tx, rx): (Sender<Sealed>, Receiver<Sealed>) = std::sync::mpsc::channel();
     let handle = std::thread::Builder::new()
         .name("csid-sealer".into())
@@ -161,7 +169,7 @@ pub fn spawn(template: Sidecar, cfg: ExperimentConfig) -> Result<Sealer> {
                     .unwrap_or_default(),
             );
             while let Ok(seg) = rx.recv() {
-                match seal_one(&seg, &template, &cfg, &mut ble_cursor) {
+                match seal_one(&seg, &template, &cfg, &mut ble_cursor, labeler.as_ref()) {
                     Ok(records) => {
                         tracing::info!(
                             index = seg.index,
@@ -214,6 +222,7 @@ fn seal_one(
     template: &Sidecar,
     cfg: &ExperimentConfig,
     ble_cursor: &mut BleCursor,
+    labeler: Option<&crate::sensing::Labeler>,
 ) -> Result<u64> {
     let mut sc = template.clone();
     sc.session_id = segment_dir_name(&template.session_id, seg.index);
@@ -247,6 +256,15 @@ fn seal_one(
         summary.ble = ble_cursor.slice(stats.first_ts_ns, stats.last_ts_ns);
     }
 
+    // Sensing labels for this segment, joined before the sidecar is final so
+    // the embedded block and the on-disk sidecar say the same thing about them.
+    let labels = labeler.and_then(|l| {
+        let (labels, meta) =
+            l.label_for_export(&seg.raw, cfg.radio.width.to_csiq(), Some(seg.index));
+        sc.sensing_labels = Some(meta);
+        labels
+    });
+
     // Finalise in memory. `ended_at` is stamped exactly once here, so the
     // embedded block and the sidecar cannot report two close times.
     sc.finalise(Status::Complete, Some(summary));
@@ -265,12 +283,13 @@ fn seal_one(
                 None
             }
         };
-        if let Err(e) = crate::export::raw_to_csiq_lossless(
+        if let Err(e) = crate::export::raw_to_csiq_labelled(
             &seg.raw,
             &out,
             cfg.radio.width.to_csiq(),
             session.as_ref(),
             cfg.export.keep_vendor_hdr,
+            labels.as_ref(),
         ) {
             // Non-fatal: the raw is the source of truth and `csid export` can
             // regenerate the container later. Still mark the segment complete
@@ -824,7 +843,7 @@ on_close = true
                 index,
             };
             let mut cursor = BleCursor::new(scratch.0.clone());
-            seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor).unwrap();
+            seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor, None).unwrap();
             raws.push(raw);
         }
         // What the pressure pass leaves behind: metadata.json and nothing else.
@@ -882,7 +901,7 @@ on_close = true
             index: 1,
         };
         let mut cursor = BleCursor::new(scratch.0.clone());
-        let records = seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor).unwrap();
+        let records = seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor, None).unwrap();
         assert_eq!(records, 8);
 
         let block = session_block(&csiq_path(&scratch));
@@ -917,7 +936,7 @@ on_close = true
             index: 1,
         };
         let mut cursor = BleCursor::new(scratch.0.clone());
-        seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor).unwrap();
+        seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor, None).unwrap();
 
         let block = session_block(&csiq_path(&scratch));
         let on_disk: serde_json::Value =
@@ -992,7 +1011,7 @@ on_close = true
             index: 1,
         };
         let mut cursor = BleCursor::new(scratch.0.clone());
-        let records = seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor).unwrap();
+        let records = seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor, None).unwrap();
         assert_eq!(records, 3);
 
         let on_disk: serde_json::Value =
@@ -1018,7 +1037,7 @@ on_close = true
             index: 1,
         };
         let mut cursor = BleCursor::new(scratch.0.clone());
-        seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor).unwrap();
+        seal_one(&seg, &template_sidecar(), &seal_cfg(), &mut cursor, None).unwrap();
 
         let out = csiq_path(&scratch);
         assert!(

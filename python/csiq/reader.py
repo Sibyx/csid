@@ -70,6 +70,11 @@ T_MONO_US = 0x12
 # 0x13 is deliberately unallocated: the driver header carries no record counter
 # distinct from SEQ (0x0D), which IS one. See the SEQ corrigendum in the spec.
 T_VENDOR_HDR = 0x14
+#: 802.11bf-shaped sensing label (24 bytes, version 1). A value of an unknown
+#: version, or shorter than 24 bytes, is skipped like an unknown type.
+T_SENSING = 0x30
+SENSING_VERSION = 1
+SENSING_LEN = 24
 T_NODE_TEMP_MC = 0x40
 T_NODE_THROTTLE = 0x41
 T_NODE_SPOOL_FREE = 0x42
@@ -161,6 +166,48 @@ class BwAntsel:
         return bool(self.antenna_sel & 0b10)
 
 
+_SENSING_KIND = {
+    1: "setup_request",
+    2: "setup_response",
+    3: "si2sr",
+    4: "sr2si",
+    5: "termination",
+}
+
+
+@dataclass(frozen=True)
+class SensingLabel:
+    """The 802.11bf-shaped sensing label of one record (TLV ``0x30``).
+
+    Present only on a record the capture tool joined to one sensing datagram of
+    a measurement setup. A record without it is not a sensing frame, or was
+    written by a tool that does not label: the session block's
+    ``sensing_labels`` group says which.
+    """
+
+    #: 1 setup request, 2 setup response, 3 SI2SR, 4 SR2SI, 5 termination.
+    kind: int
+    setup_id: int
+    #: 0 for setup and termination messages.
+    instance_id: int
+    #: Record delivery minus datagram receive, host time, microseconds.
+    offset_us: int
+    #: The SENDER's wall clock at send, ns since the epoch; 0 when unknown.
+    peer_tx_unix_ns: int
+
+    @property
+    def kind_name(self) -> Optional[str]:
+        return _SENSING_KIND.get(self.kind)
+
+
+def decode_sensing(val: bytes) -> Optional[SensingLabel]:
+    """Decode a ``SENSING`` value; ``None`` for an unknown version or a short value."""
+    if len(val) < SENSING_LEN or val[0] != SENSING_VERSION:
+        return None
+    kind, setup_id, offset_us, instance_id, peer_tx = struct.unpack_from("<xBHiQQ", val, 0)
+    return SensingLabel(kind, setup_id, instance_id, offset_us, peer_tx)
+
+
 def decode_bw_antsel(rnf: int) -> Optional[BwAntsel]:
     """Decode bandwidth and antenna selection out of a ``rate_n_flags`` word.
 
@@ -201,7 +248,11 @@ class CsiRecord:
     #: the field on the whole archive rather than inventing it. ``None`` only
     #: when the record had no rate information at all.
     bw_antsel: Optional[BwAntsel] = None
-    #: ``CLOCK_MONOTONIC`` microseconds — the clock an NTP step cannot distort.
+    #: Firmware-timer microseconds (driver-header offset 200), zero at the start
+    #: of the radio's interface or access point — **not** host ``CLOCK_MONOTONIC``
+    #: (corrigendum 2026-12-02, ``docs/CSIQ-format-v1.md``). Within one interface
+    #: lifetime it is the clock an NTP step cannot distort; never compare it with
+    #: a host monotonic stamp.
     #:
     #: ``None`` means **this record is the node's own transmission looped back**,
     #: not that the clock was unavailable. Measured as an exact biconditional
@@ -223,6 +274,8 @@ class CsiRecord:
     #: fabricated. These fields carry state on the LIVE datagram path, where the
     #: record is produced in the moment.
     node: dict[str, int] = field(default_factory=dict)
+    #: The sensing label (TLV 0x30), when the record is a sensing frame.
+    sensing: Optional[SensingLabel] = None
     seq: int = 0
     nrx: int = 0
     ntx: int = 0
@@ -269,7 +322,7 @@ class CsiRecord:
         """True when this record is the capturing node's own frame, looped back.
 
         A locally generated frame never traverses the receive path that stamps
-        ``CLOCK_MONOTONIC``, so an absent ``MONO_US`` is a semantic marker, not a
+        the firmware timer, so an absent ``MONO_US`` is a semantic marker, not a
         missing value. Verified as an exact biconditional over 2,433 records:
         1,743 own-injector records carried none, all 690 ambient records did.
 
@@ -469,6 +522,8 @@ def _decode_payload(payload: bytes) -> CsiRecord:
             (rec.mono_us,) = struct.unpack("<Q", val)
         elif ty == T_VENDOR_HDR:
             rec.vendor_hdr = bytes(val)
+        elif ty == T_SENSING:
+            rec.sensing = decode_sensing(bytes(val))
         elif ty == T_NODE_TEMP_MC:
             (rec.node["temp_mc"],) = struct.unpack("<i", val)
         elif ty == T_NODE_THROTTLE:
@@ -599,6 +654,8 @@ def _from_fast(rec: Any) -> CsiRecord:
         mono_us=rec.mono_us,
         vendor_hdr=rec.vendor_hdr,
         node=dict(rec.node),
+        # An accelerator built before TLV 0x30 has no attribute: no label, not an error.
+        sensing=SensingLabel(*s) if (s := getattr(rec, "sensing", None)) else None,
     )
 
 

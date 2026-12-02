@@ -163,12 +163,13 @@ Each record payload is a flat sequence of fields:
 | `0x0D` | `SEQ` | `u8` — 802.11 sequence byte | |
 | `0x10` | `CSI_MATRIX` | `i16[]` — interleaved I/Q | |
 | `0x11` | `BW_ANTSEL` | `u8` bandwidth code, `u8` antenna mask (below) | |
-| `0x12` | `MONO_US` | `u64` — `CLOCK_MONOTONIC` microseconds (below) | |
+| `0x12` | `MONO_US` | `u64` — firmware-timer microseconds, not host `CLOCK_MONOTONIC` (below) | |
 | `0x13` | *reserved, unused* | see the `SEQ` corrigendum | |
 | `0x14` | `VENDOR_HDR` | the 272-byte driver header, verbatim | |
 | `0x15`–`0x1F` | *reserved* | further recoveries from the 272-byte driver header | |
 | `0x20`–`0x2F` | *reserved* | 802.11be / EHT (RU allocation, per-RU tone maps) | |
-| `0x30`–`0x3F` | *reserved* | 802.11bf sensing metadata | |
+| `0x30` | `SENSING` | 24 B — 802.11bf-shaped sensing label (below) | |
+| `0x31`–`0x3F` | *reserved* | further 802.11bf sensing metadata | |
 | `0x40` | `NODE_TEMP_MC` | `i32` — SoC die temperature, millidegrees C | |
 | `0x41` | `NODE_THROTTLE` | `u32` — firmware throttle bitmask | |
 | `0x42` | `NODE_SPOOL_FREE` | `u64` — bytes free on the capture spool | |
@@ -249,18 +250,47 @@ reference readers implement this rule.
 
 ### `MONO_US` (`0x12`) — the clock a time step cannot move
 
-`u64`, microseconds of `CLOCK_MONOTONIC` on the capturing host, from driver
-header offset 200.
+`u64`, microseconds of a **firmware timer**, from driver header offset 200. The
+driver does not write this offset; the firmware does.
 
-Every other clock in the record fails a different way. `FTM` wraps every
-13.42 s and is free-running per radio. `US` wraps every 71.6 min. `UNIX_TS_NS`
-is exactly the field an NTP step corrupts — and on a fleet with no RTC, nodes
-boot in the past and get stepped, mid-capture, with **no symptom in the file**.
-This is the only monotonic wall-time a record carries.
+**Corrigendum (2026-12-02).** Until this date the field was described as
+`CLOCK_MONOTONIC` of the capturing host. It is not. The timer starts at zero
+with the radio's interface:
 
-Measured on a real capture: strictly monotonic over its non-zero samples,
-spanning 60.007 s against the host clock's 60.008 s — 3 ppm — with an implied
-uptime of 110.9 h at the first sample.
+| Capture | Zero of `MONO_US` (median of `UNIX_TS_NS − MONO_US`) |
+|---|---|
+| monitor mode | when the monitor interface was created; a later session on the same interface keeps the zero |
+| access point (`capture.mode = "ap"`) | when the access point started its BSS |
+| station (`capture.mode = "sta"`) on that access point | the access point's zero: both ends of the link share it |
+
+Measured on monad02 and monad03 (csid 0.5.0 test sessions, S3
+`benchmarks/ax210-ap-mode-2026-12-02/`): the station's zero matched the access
+point's to 9 ms, two monitor sessions on one interface had the same zero to the
+millisecond, and the node had booted six hours earlier. The rate ran 2–11 ppm
+against the host clock. The driver's receive descriptor names two firmware
+clocks, GP2 and TSF (`fw/api/rx.h`); a timer that a station shares with its
+access point is consistent with the TSF of the active interface, which is a
+hypothesis. The earlier evidence for `CLOCK_MONOTONIC`, an implied uptime of
+110.9 h, fits a monitor interface that lived that long equally well.
+
+What follows for a consumer:
+
+- Within one interface lifetime the field is strictly monotonic and a host
+  clock step does not move it. Every other clock in the record fails a
+  different way: `FTM` wraps every 13.42 s, `US` every 71.6 min, and
+  `UNIX_TS_NS` is exactly the field an NTP step corrupts — on a fleet with no
+  RTC, nodes boot in the past and get stepped, mid-capture, with **no symptom
+  in the file**.
+- Its zero moves when the interface or the firmware restarts: a reboot, an
+  `iwlwifi` reload, a recreated monitor interface, a new access point. Never
+  assume continuity across a session boundary.
+- It is **not** comparable with any host `CLOCK_MONOTONIC` stamp (for example
+  the `mono_ns` of the BLE and environment logs). Map between them through
+  `UNIX_TS_NS`.
+- On an access-point link the two ends share it, which no host clock gives.
+
+Measured on a real monitor capture: strictly monotonic over its non-zero
+samples, spanning 60.007 s against the host clock's 60.008 s (3 ppm).
 
 #### Absent means "own transmission", not "unavailable"
 
@@ -303,6 +333,77 @@ matrix barely compresses at all. That is what makes it affordable — see
 [Storage](#storage-the-file-is-compressed-the-format-is-not).
 
 Optional. A writer may omit it, and a reader must not assume it is present.
+
+### `SENSING` (`0x30`) — which sensing measurement a record is
+
+Since csid 0.5.0. A capture tool that runs an 802.11bf-shaped measurement setup
+with a peer (csid `[sensing]`: a setup with an ID, paced instances with an ID,
+an SI2SR sounding and optionally an SR2SI sounding back, a termination) joins
+its CSI records to the sensing datagrams it received. A record that joined one
+carries this field. It is 802.11bf-*shaped*: the soundings are ordinary data
+frames, not NDPs, so this field says which measurement a frame belongs to and
+nothing about how it was sounded.
+
+```text
+offset  type  field
+0       u8    label version = 1
+1       u8    kind: 1 setup request, 2 setup response, 3 SI2SR, 4 SR2SI, 5 termination
+2       u16   measurement setup ID (chosen by the initiator)
+4       i32   record delivery − datagram receive, host time, µs
+8       u64   measurement instance ID (0 for setup and termination)
+16      u64   the SENDER's wall clock at send, ns since the epoch (0 = unknown)
+```
+
+Reader rules:
+
+- **A version a reader does not know, or a value shorter than 24 bytes, is
+  skipped like an unknown type code.** The record stays valid; it carries no
+  label. A later version-1 writer may append bytes after offset 24, and a
+  reader reads the first 24.
+- **`peer_tx_unix_ns` is another node's clock.** It is the sender's wall clock
+  as the sender stamped it. It is not comparable with this record's
+  `UNIX_TS_NS` without that node's offset.
+- **A kind a reader does not name is carried verbatim**, not dropped.
+
+#### Absent means "not a sensing frame" only when the session block says so
+
+The session block of a labelled container has a `sensing_labels` group:
+
+| Field | Meaning |
+|---|---|
+| `tlv`, `label_version` | `48` (`0x30`) and `1`: what this container's records carry |
+| `segment` | the segment this container holds; absent on an unsegmented session |
+| `role`, `setup_id`, `peer_mac` | the setup and the transmitter whose records can carry a label |
+| `join` | the join over this container's records: `peer_records`, `labelled`, `duplicate`, `unlabelled`, `events_without_record`, offset quantiles, counts by tone |
+| `error` | why this container carries **no** labels, when it carries none |
+
+So:
+
+| `sensing_labels` | `SENSING` on a record | Meaning |
+|---|---|---|
+| present, no `error` | present | a sensing frame of setup `setup_id` |
+| present, no `error` | absent | not a sensing frame: other traffic of the link, or another transmitter |
+| present, `error` | absent | unknown: the join did not run for this container |
+| absent | absent | the writer did not label; the absence says nothing |
+
+**Consistency rule.** If the group reports `join.labelled > 0` and no record of the
+container carries `SENSING`, the container's labels are **unknown**: read the table's
+third row, not the second. This happens when a writer that predates `SENSING` re-derives
+a container and copies the session block unchanged (an older `csid export`). A reader
+that cannot scan the whole container first must not infer "not a sensing frame" from an
+absent field until it has seen at least one `SENSING` record in the file.
+
+#### Where the label comes from, and how it is rebuilt
+
+The raw driver stream carries no label: the driver knows nothing of a setup.
+csid joins each raw file's records from the peer to its sensing ledger
+(`sensing.csv`) when it exports that file — at segment seal, or at close for an
+unsegmented session — and writes every label to `sensing-labels.csv` in the
+session root as well. A record is named there by `(unix_ts_ns, src_mac)`. A
+re-export from the raw stream (`csid export`) rebuilds the labels from that
+file, so the raw stream plus the label file is the source of truth; when the
+file is missing, the re-exported container carries no labels and its
+`sensing_labels.error` says why.
 
 ### `NODE_*` (`0x40`–`0x44`) — the conditions, not the measurement
 
@@ -536,12 +637,15 @@ different questions, and each fails in its own way.
 | `FTM` | radio baseband, 320 MHz | 3.125 ns | ≈ 13.42 s | **all timing analysis** |
 | `US` | firmware | 1 µs | ≈ 71.6 min | coarse cross-checks |
 | `UNIX_TS_NS` | host kernel at delivery | ns (µs-jittered) | — | **wallclock anchoring** |
-| `MONO_US` | host `CLOCK_MONOTONIC` | 1 µs | — | **surviving a clock step** |
+| `MONO_US` | firmware timer, zero at interface or BSS start | 1 µs | resets on interface restart | **surviving a clock step within a session** |
 
 `MONO_US` (`0x12`) is the newest and the one to reach for when the host's
-wallclock cannot be trusted — a capturer with no RTC boots in the past and gets
-stepped, which moves `UNIX_TS_NS` under a running capture and leaves no trace.
-It is absent on a record the capturing node transmitted itself; see
+wallclock cannot be trusted inside a session — a capturer with no RTC boots in
+the past and gets stepped, which moves `UNIX_TS_NS` under a running capture and
+leaves no trace. It is a firmware timer, not host `CLOCK_MONOTONIC` (corrigendum
+2026-12-02), so its zero moves when the interface restarts and it cannot be
+compared with host-monotonic stamps. It is absent on a record the capturing node
+transmitted itself; see
 [its section above](#mono_us-0x12--the-clock-a-time-step-cannot-move).
 
 **The rule: analyse on `FTM`, anchor wallclock on `UNIX_TS_NS`.** `FTM` is

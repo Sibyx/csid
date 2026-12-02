@@ -35,11 +35,13 @@ pub const T_CSI_MATRIX: u8 = 0x10; // i16[2 * ntone * nrx * ntx] (I/Q interleave
 /// monitor width*, a session constant, and is retained unchanged.
 pub const T_BW_ANTSEL: u8 = 0x11;
 
-/// `u64` — `CLOCK_MONOTONIC` microseconds, from driver-header offset 200.
+/// `u64` — microseconds of a firmware timer, from driver-header offset 200.
 ///
-/// The clock an NTP step cannot distort, on a fleet with no RTC. `UNIX_TS_NS`
-/// is exactly the field a step corrupts, `FTM` wraps every 13.42 s and `US`
-/// every 71.6 min, so this is the only monotonic wall-time the record carries.
+/// Not host `CLOCK_MONOTONIC` (corrigendum 2026-12-02, see
+/// [`crate::raw::decode_mono_us`]): it starts at zero with the radio's
+/// interface or access point. Within one interface lifetime it is the clock an
+/// NTP step cannot distort, on a fleet with no RTC: `UNIX_TS_NS` is exactly the
+/// field a step corrupts, `FTM` wraps every 13.42 s and `US` every 71.6 min.
 ///
 /// **Absent means the record is the node's own transmission**, not that the
 /// clock was unavailable — see [`crate::raw::decode_mono_us`].
@@ -58,7 +60,57 @@ pub const T_VENDOR_HDR: u8 = 0x14;
 
 // 0x15..0x1F  reserved: further 272-byte-header recoveries
 // 0x20..0x2F  reserved: EHT-specific (RU allocation, per-RU tone maps, …)
-// 0x30..0x3F  reserved: 802.11bf sensing metadata
+// 0x30..0x3F  802.11bf sensing metadata
+
+/// The 802.11bf-shaped sensing label of a record (24 bytes, little-endian):
+///
+/// | bytes | field |
+/// |---|---|
+/// | 0 | label version, `1` |
+/// | 1 | kind (1 setup request, 2 setup response, 3 SI2SR, 4 SR2SI, 5 termination) |
+/// | 2..4 | `u16` measurement setup ID |
+/// | 4..8 | `i32` record delivery − datagram receive, host time, µs |
+/// | 8..16 | `u64` measurement instance ID |
+/// | 16..24 | `u64` sender's wall clock at send, ns (0 = unknown) |
+///
+/// A value whose version this build does not know, or that is shorter than 24
+/// bytes, is skipped like an unknown type: the record stays valid and carries
+/// no label. Longer values of version 1 are read for their first 24 bytes, so
+/// a later version 1 writer may append fields.
+pub const T_SENSING: u8 = 0x30;
+/// The `SENSING` label version this build writes and reads.
+pub const SENSING_VERSION: u8 = 1;
+/// The bytes of a version 1 `SENSING` value.
+pub const SENSING_LEN: usize = 24;
+// 0x31..0x3F  reserved: further 802.11bf sensing metadata
+
+/// Encode a [`SensingLabel`] as a `SENSING` value.
+pub fn encode_sensing(s: &crate::record::SensingLabel) -> [u8; SENSING_LEN] {
+    let mut v = [0u8; SENSING_LEN];
+    v[0] = SENSING_VERSION;
+    v[1] = s.kind;
+    v[2..4].copy_from_slice(&s.setup_id.to_le_bytes());
+    v[4..8].copy_from_slice(&s.offset_us.to_le_bytes());
+    v[8..16].copy_from_slice(&s.instance_id.to_le_bytes());
+    v[16..24].copy_from_slice(&s.peer_tx_unix_ns.to_le_bytes());
+    v
+}
+
+/// Decode a `SENSING` value. `None` for a version this build does not know or
+/// a value too short to hold version 1 — never an error.
+pub fn decode_sensing(val: &[u8]) -> Option<crate::record::SensingLabel> {
+    if val.len() < SENSING_LEN || val[0] != SENSING_VERSION {
+        return None;
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(val[o..o + 8].try_into().unwrap());
+    Some(crate::record::SensingLabel {
+        kind: val[1],
+        setup_id: u16::from_le_bytes([val[2], val[3]]),
+        offset_us: i32::from_le_bytes(val[4..8].try_into().unwrap()),
+        instance_id: u64_at(8),
+        peer_tx_unix_ns: u64_at(16),
+    })
+}
 
 // -- 0x40..0x4F: node and host state, sampled periodically --------------------
 //
@@ -170,6 +222,9 @@ pub fn encode_payload(r: &CsiRecord) -> Vec<u8> {
     if let Some(h) = &r.vendor_hdr {
         put_tlv(&mut out, T_VENDOR_HDR, h);
     }
+    if let Some(s) = &r.sensing {
+        put_tlv(&mut out, T_SENSING, &encode_sensing(s));
+    }
     if let Some(v) = r.node.temp_mc {
         put_tlv(&mut out, T_NODE_TEMP_MC, &v.to_le_bytes());
     }
@@ -217,6 +272,7 @@ pub fn decode_payload(payload: &[u8]) -> Result<CsiRecord> {
     let mut bw_antsel = None;
     let mut mono_us = None;
     let mut vendor_hdr = None;
+    let mut sensing = None;
     let mut node = NodeState::default();
     let mut iq = Vec::new();
 
@@ -301,6 +357,7 @@ pub fn decode_payload(payload: &[u8]) -> Result<CsiRecord> {
                 ))
             }
             T_VENDOR_HDR => vendor_hdr = Some(val.to_vec()),
+            T_SENSING => sensing = decode_sensing(val),
             T_NODE_TEMP_MC => {
                 node.temp_mc = Some(i32::from_le_bytes(
                     val.try_into()
@@ -351,6 +408,7 @@ pub fn decode_payload(payload: &[u8]) -> Result<CsiRecord> {
         mono_us,
         vendor_hdr,
         node,
+        sensing,
         seq,
         nrx: nrx.ok_or(CsiqError::Malformed("missing nrx"))?,
         ntx: ntx.ok_or(CsiqError::Malformed("missing ntx"))?,

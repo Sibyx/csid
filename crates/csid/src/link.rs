@@ -1,0 +1,952 @@
+//! Link bring-up for associated captures (`capture.mode = "ap"` and `"sta"`).
+//!
+//! An associated capture needs a link before it has anything to hear. Until
+//! 0.5.0 the link was the operator's: a supplicant somebody else ran. This
+//! module lets a session own it instead — an access point on the AX210
+//! (`[ap].manage`), a station association (`[sta].manage`), an address on the
+//! link interface and a paced datagram stream to the peer (`[link]`).
+//!
+//! # Why the access point needs a procedure
+//!
+//! Measured on monad02 on 2026-12-02 (AX210, firmware 78, iax patch 0024 with
+//! `options iwlwifi lar_disable=0`):
+//!
+//! - After a firmware start every 5 GHz channel is NO-IR and `hostapd` refuses
+//!   it (`Frequency 5745 (primary) not allowed for AP mode, flags: ... NO-IR`).
+//! - One scan on the station interface makes the firmware adopt the country of
+//!   the beacons it hears. For SK that opened 5735-5835 MHz (channels 149-165)
+//!   and left 5170-5250 MHz NO-IR.
+//! - Or the firmware is told the country (`IWL_MVM_VENDOR_CMD_SET_COUNTRY`).
+//!   For SK that opened the same five channels.
+//! - The firmware restarts when the last interface of the radio goes down. A
+//!   country learned from a scan is gone after that; a country set with the
+//!   vendor command is replayed by the driver and stays. A reboot clears both.
+//! - `hostapd` on the station interface cycles it, so with a scan-learned
+//!   country it loses the country before the first beacon. With the station
+//!   interface kept up and the access point on a second interface, `hostapd`
+//!   reached `AP-ENABLED` every time, on both regulatory paths, from cold.
+//!
+//! So the order here is fixed: station interface up, AP interface created,
+//! regulatory warm-up until the channel may initiate radiation, then `hostapd`.
+//!
+//! Everything a session starts it also stops. [`LinkGuard`] holds the child
+//! processes and the undo commands, and its `Drop` runs them, so a session that
+//! fails halfway leaves the radio as it found it.
+
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+
+use crate::caps::{self, Band, WidthCfg};
+use crate::config::{ApConfig, DriverConfig, ExperimentConfig, LinkConfig, StaConfig};
+use crate::radio::{self, ObservedLink, Tuning};
+use crate::util;
+
+/// UDP discard. Nothing listens there, which is the point: the datagram only
+/// has to cross the air.
+const TRAFFIC_PORT: u16 = 9;
+
+/// Counters of the paced stream, readable while it runs.
+#[derive(Debug, Default)]
+pub struct TrafficStats {
+    pub sent: AtomicU64,
+    pub errors: AtomicU64,
+    pub skipped: AtomicU64,
+}
+
+struct Traffic {
+    stop: Arc<AtomicBool>,
+    stats: Arc<TrafficStats>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Owns everything a session started for its link, and undoes it on drop.
+pub struct LinkGuard {
+    children: Vec<(String, Child)>,
+    /// Commands to run at teardown, last added first.
+    undo: Vec<Vec<String>>,
+    workdir: Option<PathBuf>,
+    traffic: Option<Traffic>,
+}
+
+impl LinkGuard {
+    /// A guard that owns nothing yet (observe-only sessions still use it for
+    /// the address and the traffic stream).
+    pub fn empty() -> Self {
+        LinkGuard {
+            children: Vec::new(),
+            undo: Vec::new(),
+            workdir: None,
+            traffic: None,
+        }
+    }
+
+    fn undo_with(&mut self, cmd: &[&str]) {
+        self.undo.push(cmd.iter().map(|s| s.to_string()).collect());
+    }
+
+    fn workdir(&mut self) -> Result<PathBuf> {
+        if let Some(d) = &self.workdir {
+            return Ok(d.clone());
+        }
+        let dir = PathBuf::from(format!("/run/csid/link-{}", std::process::id()));
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The configuration files in here carry a passphrase.
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        self.workdir = Some(dir.clone());
+        Ok(dir)
+    }
+
+    /// Put `link.address` on `iface` for the session.
+    pub fn configure_address(&mut self, iface: &str, link: &LinkConfig) -> Result<()> {
+        if link.address.is_empty() {
+            return Ok(());
+        }
+        util::run("ip", &["addr", "replace", &link.address, "dev", iface])
+            .with_context(|| format!("putting {} on {iface}", link.address))?;
+        self.undo_with(&["ip", "addr", "del", &link.address, "dev", iface]);
+        tracing::info!(iface, address = %link.address, "link address set");
+        Ok(())
+    }
+
+    /// Start the paced datagram stream to `link.peer` (no-op at 0 Hz).
+    pub fn start_traffic(&mut self, link: &LinkConfig) -> Result<()> {
+        if link.traffic_hz == 0 {
+            return Ok(());
+        }
+        let local: Ipv4Addr = link
+            .address
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .context("link.address")?;
+        let peer: Ipv4Addr = link.peer.parse().context("link.peer")?;
+        // Bound to the link's own address, so the datagrams cannot leave
+        // through the management radio's default route.
+        let sock = UdpSocket::bind(SocketAddrV4::new(local, 0))
+            .with_context(|| format!("binding the traffic socket to {local}"))?;
+        let dest = SocketAddrV4::new(peer, TRAFFIC_PORT);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(TrafficStats::default());
+        let (hz, bytes) = (link.traffic_hz, link.payload_bytes);
+        let (t_stop, t_stats) = (stop.clone(), stats.clone());
+        let handle = thread::Builder::new()
+            .name("csid-link-traffic".into())
+            .spawn(move || pace(sock, dest, hz, bytes, t_stop, t_stats))
+            .context("spawning the traffic thread")?;
+        tracing::info!(%peer, rate_hz = hz, payload_bytes = bytes, "link traffic started");
+        self.traffic = Some(Traffic {
+            stop,
+            stats,
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+
+    /// `(sent, errors, skipped)` of the paced stream so far.
+    pub fn traffic_counts(&self) -> Option<(u64, u64, u64)> {
+        self.traffic.as_ref().map(|t| {
+            (
+                t.stats.sent.load(Ordering::Relaxed),
+                t.stats.errors.load(Ordering::Relaxed),
+                t.stats.skipped.load(Ordering::Relaxed),
+            )
+        })
+    }
+}
+
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        if let Some(mut t) = self.traffic.take() {
+            t.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = t.handle.take() {
+                let _ = h.join();
+            }
+            tracing::info!(
+                sent = t.stats.sent.load(Ordering::Relaxed),
+                errors = t.stats.errors.load(Ordering::Relaxed),
+                skipped = t.stats.skipped.load(Ordering::Relaxed),
+                "link traffic stopped"
+            );
+        }
+        for (name, mut child) in self.children.drain(..).rev() {
+            stop_child(&name, &mut child);
+        }
+        for cmd in self.undo.drain(..).rev() {
+            let args: Vec<&str> = cmd[1..].iter().map(String::as_str).collect();
+            if let Err(e) = util::run(&cmd[0], &args) {
+                tracing::warn!(command = %cmd.join(" "), error = %e, "link teardown step failed (continuing)");
+            }
+        }
+        if let Some(dir) = self.workdir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// SIGTERM, a grace period, then SIGKILL. Both daemons clean their interface
+/// state up on SIGTERM, which a plain `kill()` (SIGKILL) would skip.
+fn stop_child(name: &str, child: &mut Child) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    tracing::info!(process = name, "link process stopped");
+}
+
+/// Absolute-deadline pacing: a slot that was missed is skipped, never sent
+/// late in a bunch (the same rule as the monitor-mode injector).
+fn pace(
+    sock: UdpSocket,
+    dest: SocketAddrV4,
+    hz: u32,
+    bytes: usize,
+    stop: Arc<AtomicBool>,
+    stats: Arc<TrafficStats>,
+) {
+    let period = Duration::from_nanos(1_000_000_000 / u64::from(hz.max(1)));
+    let mut payload = vec![0u8; bytes.max(16)];
+    payload[..8].copy_from_slice(b"CSIDLINK");
+    let start = Instant::now();
+    let mut slot: u64 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let due = start + period.mul_f64(slot as f64);
+        let now = Instant::now();
+        if due > now {
+            thread::sleep(due - now);
+        } else if now - due > period {
+            // Late by more than a slot: jump to the current one.
+            let behind = ((now - due).as_nanos() / period.as_nanos().max(1)) as u64;
+            stats.skipped.fetch_add(behind, Ordering::Relaxed);
+            slot += behind;
+            continue;
+        }
+        payload[8..16].copy_from_slice(&slot.to_le_bytes());
+        match sock.send_to(&payload, dest) {
+            Ok(_) => stats.sent.fetch_add(1, Ordering::Relaxed),
+            Err(_) => stats.errors.fetch_add(1, Ordering::Relaxed),
+        };
+        slot += 1;
+    }
+}
+
+fn interface_is_up(iface: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{iface}/flags"))
+        .ok()
+        .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        .is_some_and(|flags| flags & 1 == 1)
+}
+
+/// Bring `iface` up, and remember to take it down again if it was down.
+fn ensure_up(guard: &mut LinkGuard, iface: &str) -> Result<()> {
+    if !radio::interface_exists(iface) {
+        anyhow::bail!("interface {iface} does not exist");
+    }
+    if !interface_is_up(iface) {
+        util::run("ip", &["link", "set", iface, "up"])
+            .with_context(|| format!("bringing {iface} up"))?;
+        guard.undo_with(&["ip", "link", "set", iface, "down"]);
+    }
+    Ok(())
+}
+
+/// May the radio initiate radiation on `freq_mhz`? Read from the text of
+/// `iw phy <phy> channels`. `None` when the frequency is not listed at all.
+pub fn channel_initiates(channels_text: &str, freq_mhz: u32) -> Option<bool> {
+    let needle_a = format!("* {freq_mhz} MHz");
+    let needle_b = format!("* {freq_mhz}.0 MHz");
+    let mut lines = channels_text.lines();
+    while let Some(line) = lines.next() {
+        let t = line.trim_start();
+        if !(t.starts_with(&needle_a) || t.starts_with(&needle_b)) {
+            continue;
+        }
+        if t.contains("(disabled)") {
+            return Some(false);
+        }
+        for detail in lines.by_ref() {
+            let d = detail.trim_start();
+            if d.starts_with('*') || d.starts_with("Band ") {
+                break;
+            }
+            if d.starts_with("No IR") || d.starts_with("Radar detection") {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+    None
+}
+
+fn read_channels(wiphy: u32) -> String {
+    util::run_opt("iw", &["phy", &format!("phy{wiphy}"), "channels"]).unwrap_or_default()
+}
+
+/// Make the firmware permit an access point on `freq_mhz`, or fail.
+fn warm_up_regulatory(
+    ap: &ApConfig,
+    driver: &DriverConfig,
+    station: &str,
+    wiphy: u32,
+    freq_mhz: u32,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(ap.warmup_timeout_s);
+    let mut country_sent = false;
+    let mut scans = 0u32;
+    loop {
+        match channel_initiates(&read_channels(wiphy), freq_mhz) {
+            Some(true) => {
+                tracing::info!(
+                    freq_mhz,
+                    scans,
+                    country_sent,
+                    regdomain = ?radio::regdomain(),
+                    "regulatory warm-up done: the channel may initiate radiation"
+                );
+                return Ok(());
+            }
+            None => anyhow::bail!(
+                "{freq_mhz} MHz is not a channel of phy{wiphy} (`iw phy phy{wiphy} channels`)"
+            ),
+            Some(false) => {}
+        }
+        if Instant::now() >= deadline || ap.regulatory == "none" {
+            anyhow::bail!(
+                "{freq_mhz} MHz is still NO-IR (or radar) on phy{wiphy} after {scans} scan(s), \
+                 regulatory = {:?}. The AX210 firmware permits an access point only where its \
+                 own country table allows initiating radiation; on 2026-12-02 in SK that was \
+                 channels 149-165 and not 36-48. Check `iw reg get` for the self-managed phy — \
+                 if there is none, the driver runs with the LAR bypass (`lar_disable=1`).",
+                ap.regulatory
+            );
+        }
+        if ap.regulatory == "country" && !country_sent {
+            crate::source::set_country(driver, station, &ap.country)?;
+            country_sent = true;
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        // `scan`, and the fallback of `country` when the firmware's table for
+        // that country still keeps the channel passive until it hears beacons.
+        scans += 1;
+        if let Err(e) = util::run("iw", &["dev", station, "scan"]) {
+            tracing::debug!(error = %e, "warm-up scan failed (retrying)");
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// The `hostapd` configuration for a managed access point.
+pub fn hostapd_config(ap: &ApConfig, band: Band, channel: u32, width: WidthCfg) -> Result<String> {
+    let freq = caps::channel_to_freq(band, channel)
+        .ok_or_else(|| anyhow::anyhow!("channel {channel} has no frequency in this band"))?;
+    let (hw_mode, five) = match band {
+        Band::Ghz24 => ("g", false),
+        Band::Ghz5 => ("a", true),
+        Band::Ghz6 => anyhow::bail!("a managed access point on 6 GHz is not implemented"),
+    };
+    let vht = five && matches!(ap.phy.as_str(), "vht" | "he");
+    let he = ap.phy == "he";
+
+    let mut c = String::new();
+    let mut put = |k: &str, v: &str| {
+        c.push_str(k);
+        c.push('=');
+        c.push_str(v);
+        c.push('\n');
+    };
+    put("interface", &ap.interface);
+    put("driver", "nl80211");
+    put("ssid", &ap.ssid);
+    put("hw_mode", hw_mode);
+    put("channel", &channel.to_string());
+    put("beacon_int", "100");
+    put("wmm_enabled", "1");
+    if ap.ftm_responder {
+        put("ftm_responder", "1");
+    }
+
+    // The 40 MHz half the primary channel sits in decides HT40+ or HT40-.
+    let ht40 = |plus: bool| if plus { "[HT40+]" } else { "[HT40-]" };
+    match width {
+        WidthCfg::Noht => {}
+        WidthCfg::Ht20 => put("ieee80211n", "1"),
+        WidthCfg::Ht40Plus | WidthCfg::Ht40Minus => {
+            put("ieee80211n", "1");
+            put(
+                "ht_capab",
+                &format!(
+                    "{}[SHORT-GI-20][SHORT-GI-40]",
+                    ht40(width == WidthCfg::Ht40Plus)
+                ),
+            );
+        }
+        WidthCfg::W80 => {
+            if !vht {
+                anyhow::bail!("an 80 MHz access point needs 5 GHz and ap.phy = \"vht\" or \"he\"");
+            }
+            let center = caps::center_freq(band, channel, width)?
+                .ok_or_else(|| anyhow::anyhow!("no 80 MHz centre for channel {channel}"))?;
+            // Primary at -30 or +10 MHz from the centre is the lower channel
+            // of its 40 MHz pair.
+            let plus = matches!(freq as i64 - center as i64, -30 | 10);
+            let seg0 = ((center - 5000) / 5).to_string();
+            put("ieee80211n", "1");
+            put(
+                "ht_capab",
+                &format!("{}[SHORT-GI-20][SHORT-GI-40]", ht40(plus)),
+            );
+            put("vht_oper_chwidth", "1");
+            put("vht_oper_centr_freq_seg0_idx", &seg0);
+            put("vht_capab", "[SHORT-GI-80]");
+            if he {
+                put("he_oper_chwidth", "1");
+                put("he_oper_centr_freq_seg0_idx", &seg0);
+            }
+        }
+        WidthCfg::W160 | WidthCfg::W320 => anyhow::bail!(
+            "a managed access point wider than 80 MHz is not implemented: the 160 MHz blocks \
+             of 5 GHz include radar channels, which the AX210 firmware keeps NO-IR"
+        ),
+    }
+    if width != WidthCfg::Noht {
+        if vht {
+            put("ieee80211ac", "1");
+        }
+        if he {
+            put("ieee80211ax", "1");
+        }
+    }
+    put("wpa", "2");
+    put("wpa_key_mgmt", "WPA-PSK");
+    put("rsn_pairwise", "CCMP");
+    put("wpa_passphrase", &ap.passphrase);
+    Ok(c)
+}
+
+/// The `wpa_supplicant` configuration for a managed association.
+pub fn supplicant_config(sta: &StaConfig, freq_mhz: u32) -> String {
+    let mut c = String::from("network={\n");
+    c.push_str(&format!("    ssid=\"{}\"\n", sta.ssid));
+    c.push_str(&format!("    psk=\"{}\"\n", sta.passphrase));
+    c.push_str("    key_mgmt=WPA-PSK\n");
+    if !sta.bssid.is_empty() {
+        c.push_str(&format!("    bssid={}\n", sta.bssid));
+    }
+    c.push_str(&format!(
+        "    scan_freq={freq_mhz}\n    freq_list={freq_mhz}\n}}\n"
+    ));
+    c
+}
+
+fn write_private(path: &PathBuf, text: &str) -> Result<()> {
+    fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn spawn_logged(program: &str, args: &[&str], log: &PathBuf) -> Result<Child> {
+    let out = fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let err = out.try_clone()?;
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .with_context(|| format!("spawning `{program} {}`", args.join(" ")))
+}
+
+fn log_tail(log: &PathBuf) -> String {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(8)..].join(" | ")
+}
+
+/// What `iw dev <iface> info` says about an interface in AP mode.
+pub fn parse_ap_info(text: &str) -> (bool, Option<String>, Option<String>) {
+    let mut is_ap = false;
+    let mut ssid = None;
+    let mut addr = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "type AP" {
+            is_ap = true;
+        } else if let Some(s) = t.strip_prefix("ssid ") {
+            ssid = Some(s.to_string());
+        } else if let Some(a) = t.strip_prefix("addr ") {
+            addr = Some(a.to_string());
+        }
+    }
+    (is_ap, ssid, addr)
+}
+
+/// Read the access point that runs on `ap.interface`. `None` while it does
+/// not beacon (no SSID or no channel yet).
+pub fn read_ap(ap: &ApConfig) -> Result<Option<ObservedLink>> {
+    let iface = ap.interface.as_str();
+    let info_text = util::run_opt("iw", &["dev", iface, "info"]).unwrap_or_default();
+    let (is_ap, ssid, addr) = parse_ap_info(&info_text);
+    let info = radio::parse_iw_info(&info_text);
+    let (Some(freq), Some(bssid), Some(ssid)) = (info.control_freq_mhz, addr, ssid) else {
+        return Ok(None);
+    };
+    if !is_ap {
+        return Ok(None);
+    }
+    let (band, _channel) = caps::freq_to_channel(freq).ok_or_else(|| {
+        anyhow::anyhow!("{iface} is on {freq} MHz, which is not a channel this build knows")
+    })?;
+    let width_mhz = info.width_mhz.unwrap_or(20);
+    let width =
+        WidthCfg::from_observed(width_mhz, freq, info.center_freq_mhz).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{iface} reports a {width_mhz} MHz access point this build has no width token for"
+            )
+        })?;
+    Ok(Some(ObservedLink {
+        bssid,
+        ssid: Some(ssid),
+        tuning: Tuning {
+            band,
+            freq,
+            center: width
+                .needs_center()
+                .then_some(info.center_freq_mhz)
+                .flatten(),
+            width,
+        },
+        width_mhz,
+    }))
+}
+
+/// Read the access point an `ap` session captures on, and refuse the wrong one.
+pub fn observe_ap(ap: &ApConfig) -> Result<ObservedLink> {
+    let link = read_ap(ap)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} is not a beaconing access point, so an AP-mode capture has no stations to \
+             hear. Start one (hostapd), or set ap.manage = true.",
+            ap.interface
+        )
+    })?;
+    if !ap.ssid.is_empty() && link.ssid.as_deref() != Some(ap.ssid.as_str()) {
+        anyhow::bail!(
+            "{} runs SSID {:?}, and the profile requires {:?}",
+            ap.interface,
+            link.ssid,
+            ap.ssid
+        );
+    }
+    tracing::info!(
+        iface = %ap.interface,
+        bssid = %link.bssid,
+        ssid = ?link.ssid,
+        freq = link.tuning.freq,
+        width_mhz = link.width_mhz,
+        center = ?link.tuning.center,
+        "AP-mode capture: channel and width observed off the access point"
+    );
+    Ok(link)
+}
+
+/// Create the AP interface, warm the regulatory state up and run `hostapd`.
+pub fn bring_up_ap(cfg: &ExperimentConfig, driver: &DriverConfig) -> Result<LinkGuard> {
+    let ap = &cfg.ap;
+    let station = cfg.radio.interface.as_str();
+    let band = caps::resolve_band(&cfg.radio)?;
+    let freq = caps::channel_to_freq(band, cfg.radio.channel)
+        .ok_or_else(|| anyhow::anyhow!("channel {} has no frequency", cfg.radio.channel))?;
+    let conf = hostapd_config(ap, band, cfg.radio.channel, cfg.radio.width)?;
+
+    let mut guard = LinkGuard::empty();
+    // The station interface stays up for the whole session: it is what keeps
+    // the firmware, and with it the learned country, alive.
+    ensure_up(&mut guard, station)?;
+    let wiphy = radio::phy_index(station)?;
+
+    if !radio::interface_exists(&ap.interface) {
+        util::run(
+            "iw",
+            &[
+                "dev",
+                station,
+                "interface",
+                "add",
+                &ap.interface,
+                "type",
+                "__ap",
+            ],
+        )
+        .with_context(|| format!("creating the AP interface {} on {station}", ap.interface))?;
+        guard.undo_with(&["iw", "dev", &ap.interface, "del"]);
+    }
+
+    warm_up_regulatory(ap, driver, station, wiphy, freq)?;
+
+    let dir = guard.workdir()?;
+    let conf_path = dir.join("hostapd.conf");
+    let log_path = dir.join("hostapd.log");
+    write_private(&conf_path, &conf)?;
+    let child = spawn_logged("hostapd", &[&conf_path.to_string_lossy()], &log_path)?;
+    guard.children.push(("hostapd".to_string(), child));
+
+    // A 40/80 MHz access point scans for overlapping networks before its
+    // first beacon, so this takes several seconds.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some((_, child)) = guard.children.last_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                anyhow::bail!(
+                    "hostapd exited ({status}) before the access point came up: {}",
+                    log_tail(&log_path)
+                );
+            }
+        }
+        if read_ap(ap)?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "hostapd did not bring {} up within 30 s: {}",
+                ap.interface,
+                log_tail(&log_path)
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    tracing::info!(
+        iface = %ap.interface,
+        ssid = %ap.ssid,
+        freq,
+        width = cfg.radio.width.iw_token(),
+        phy = %ap.phy,
+        "access point up"
+    );
+    Ok(guard)
+}
+
+/// `Power save: on` / `off` from `iw dev <iface> get power_save`.
+pub fn parse_power_save(text: &str) -> Option<&'static str> {
+    match text.trim().strip_prefix("Power save:")?.trim() {
+        "on" => Some("on"),
+        "off" => Some("off"),
+        _ => None,
+    }
+}
+
+impl LinkGuard {
+    /// Fix the transmit power of the link interface and give it back to the
+    /// driver (`txpower auto`) at close.
+    pub fn set_tx_power(&mut self, iface: &str, dbm: u32) -> Result<()> {
+        set_tx_power(iface, dbm)?;
+        self.undo_with(&["iw", "dev", iface, "set", "txpower", "auto"]);
+        Ok(())
+    }
+}
+
+/// Fix the transmit power of a link interface, in dBm.
+pub fn set_tx_power(iface: &str, dbm: u32) -> Result<()> {
+    util::run(
+        "iw",
+        &[
+            "dev",
+            iface,
+            "set",
+            "txpower",
+            "fixed",
+            &(dbm * 100).to_string(),
+        ],
+    )
+    .with_context(|| format!("setting {dbm} dBm on {iface}"))?;
+    tracing::info!(iface, tx_power_dbm = dbm, "link transmit power fixed");
+    Ok(())
+}
+
+/// The `txpower` line of `iw dev <iface> info`, in dBm.
+pub fn parse_tx_power_dbm(info_text: &str) -> Option<f64> {
+    info_text.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("txpower ")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// The transmit power the interface reports now, in dBm.
+pub fn read_tx_power_dbm(iface: &str) -> Option<f64> {
+    parse_tx_power_dbm(&util::run_opt("iw", &["dev", iface, "info"])?)
+}
+
+/// The regulatory lines `iw reg get` prints for one wiphy: whether the phy is
+/// self-managed (LAR on) and the country it holds. `None` when the phy has no
+/// section of its own, which is what the LAR bypass looks like.
+pub fn parse_phy_regdom(reg_text: &str, wiphy: u32) -> Option<(bool, String)> {
+    let header = format!("phy#{wiphy}");
+    let mut lines = reg_text.lines();
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if t == header || t.starts_with(&format!("{header} ")) {
+            let self_managed = t.contains("self-managed");
+            let country = lines
+                .next()
+                .and_then(|l| l.trim().strip_prefix("country "))
+                .map(|c| c.split(':').next().unwrap_or(c).trim().to_string())
+                .unwrap_or_default();
+            return Some((self_managed, country));
+        }
+    }
+    None
+}
+
+/// The regulatory state of one wiphy now (see [`parse_phy_regdom`]).
+pub fn phy_regdom(wiphy: u32) -> Option<(bool, String)> {
+    parse_phy_regdom(&util::run_opt("iw", &["reg", "get"])?, wiphy)
+}
+
+/// Run `wpa_supplicant` on the capture interface and wait for the association.
+pub fn bring_up_sta(cfg: &ExperimentConfig) -> Result<LinkGuard> {
+    let iface = cfg.radio.interface.as_str();
+    let band = caps::resolve_band(&cfg.radio)?;
+    let freq = caps::channel_to_freq(band, cfg.radio.channel)
+        .ok_or_else(|| anyhow::anyhow!("channel {} has no frequency", cfg.radio.channel))?;
+
+    let mut guard = LinkGuard::empty();
+    ensure_up(&mut guard, iface)?;
+    let dir = guard.workdir()?;
+    let conf_path = dir.join("wpa_supplicant.conf");
+    let log_path = dir.join("wpa_supplicant.log");
+    write_private(&conf_path, &supplicant_config(&cfg.sta, freq))?;
+    let child = spawn_logged(
+        "wpa_supplicant",
+        &[
+            "-i",
+            iface,
+            "-D",
+            "nl80211",
+            "-c",
+            &conf_path.to_string_lossy(),
+        ],
+        &log_path,
+    )?;
+    guard.children.push(("wpa_supplicant".to_string(), child));
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if let Some((_, child)) = guard.children.last_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                anyhow::bail!(
+                    "wpa_supplicant exited ({status}) before the association: {}",
+                    log_tail(&log_path)
+                );
+            }
+        }
+        // "Connected" in `iw link` precedes the four-way handshake. The
+        // supplicant's own completion line is the one that means "keyed".
+        let keyed = fs::read_to_string(&log_path).is_ok_and(|t| t.contains("CTRL-EVENT-CONNECTED"));
+        if keyed && radio::read_link(iface)?.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "{iface} did not associate to {:?} on {freq} MHz within 45 s: {}",
+                cfg.sta.ssid,
+                log_tail(&log_path)
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    // Set after the association: mac80211 applies the power-save state to the
+    // link it has, and a fresh managed interface starts with it on. The state
+    // found here is put back at close.
+    let ps = if cfg.sta.power_save { "on" } else { "off" };
+    let before = util::run_opt("iw", &["dev", iface, "get", "power_save"])
+        .and_then(|t| parse_power_save(&t));
+    match util::run("iw", &["dev", iface, "set", "power_save", ps]) {
+        Ok(_) => {
+            if let Some(prev) = before.filter(|p| *p != ps) {
+                guard.undo_with(&["iw", "dev", iface, "set", "power_save", prev]);
+            }
+        }
+        Err(e) => tracing::warn!(iface, error = %e, "setting power save {ps} failed (continuing)"),
+    }
+    tracing::info!(iface, ssid = %cfg.sta.ssid, freq, power_save = ps, "station associated");
+    Ok(guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNELS: &str = "Band 2:\n\
+\t* 5180 MHz [36] \n\
+\t  Maximum TX power: 22.0 dBm\n\
+\t  No IR\n\
+\t  Channel widths: 20MHz HT40+ VHT80 VHT160\n\
+\t* 5260 MHz [52] \n\
+\t  Maximum TX power: 22.0 dBm\n\
+\t  Radar detection\n\
+\t  Channel widths: 20MHz HT40+ VHT80 VHT160\n\
+\t* 5745 MHz [149] \n\
+\t  Maximum TX power: 22.0 dBm\n\
+\t  Channel widths: 20MHz HT40+ VHT80\n\
+\t* 5765 MHz [153] \n\
+\t  Maximum TX power: 22.0 dBm\n\
+\t  Channel widths: 20MHz HT40- VHT80\n\
+\t* 5885 MHz [177] (disabled)\n";
+
+    /// The listing is the one monad02 printed on 2026-12-02 after the scan
+    /// set country SK: channel 36 stayed NO-IR, channel 149 opened.
+    #[test]
+    fn a_no_ir_channel_does_not_initiate() {
+        assert_eq!(channel_initiates(CHANNELS, 5180), Some(false));
+        assert_eq!(channel_initiates(CHANNELS, 5745), Some(true));
+        assert_eq!(channel_initiates(CHANNELS, 5765), Some(true));
+    }
+
+    #[test]
+    fn radar_disabled_and_unknown_channels() {
+        assert_eq!(channel_initiates(CHANNELS, 5260), Some(false));
+        assert_eq!(channel_initiates(CHANNELS, 5885), Some(false));
+        assert_eq!(channel_initiates(CHANNELS, 5500), None);
+    }
+
+    fn ap(phy: &str) -> ApConfig {
+        ApConfig {
+            manage: true,
+            ssid: "monad-ap-test".into(),
+            passphrase: "0123456789".into(),
+            phy: phy.into(),
+            ..ApConfig::default()
+        }
+    }
+
+    /// The configuration that reached AP-ENABLED at 80 MHz on monad02.
+    #[test]
+    fn he80_on_channel_149_centres_on_155() {
+        let c = hostapd_config(&ap("he"), Band::Ghz5, 149, WidthCfg::W80).unwrap();
+        for line in [
+            "interface=ap0",
+            "hw_mode=a",
+            "channel=149",
+            "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]",
+            "vht_oper_chwidth=1",
+            "vht_oper_centr_freq_seg0_idx=155",
+            "he_oper_centr_freq_seg0_idx=155",
+            "ieee80211ac=1",
+            "ieee80211ax=1",
+            "wpa_passphrase=0123456789",
+        ] {
+            assert!(c.lines().any(|l| l == line), "missing {line:?} in:\n{c}");
+        }
+    }
+
+    #[test]
+    fn the_upper_channel_of_a_pair_is_ht40_minus() {
+        let c = hostapd_config(&ap("vht"), Band::Ghz5, 153, WidthCfg::W80).unwrap();
+        assert!(c.contains("ht_capab=[HT40-]"));
+        assert!(c.contains("vht_oper_centr_freq_seg0_idx=155"));
+        assert!(!c.contains("ieee80211ax"));
+    }
+
+    #[test]
+    fn ht20_offers_no_wide_phy_fields() {
+        let c = hostapd_config(&ap("ht"), Band::Ghz5, 149, WidthCfg::Ht20).unwrap();
+        assert!(c.contains("ieee80211n=1"));
+        assert!(!c.contains("vht_oper") && !c.contains("ieee80211ac"));
+    }
+
+    #[test]
+    fn wider_than_80_is_refused() {
+        assert!(hostapd_config(&ap("he"), Band::Ghz5, 36, WidthCfg::W160).is_err());
+    }
+
+    #[test]
+    fn supplicant_config_pins_the_frequency() {
+        let sta = StaConfig {
+            ssid: "monad-ap-test".into(),
+            passphrase: "0123456789".into(),
+            ..StaConfig::default()
+        };
+        let c = supplicant_config(&sta, 5745);
+        assert!(c.contains("ssid=\"monad-ap-test\""));
+        assert!(c.contains("scan_freq=5745"));
+        assert!(c.contains("freq_list=5745"));
+        assert!(!c.contains("bssid="));
+    }
+
+    /// `iw reg get` on monad02, 2026-12-02, after the vendor command set SK.
+    const REG: &str = "global\ncountry SK: DFS-ETSI\n\t(2400 - 2483 @ 40), (N/A, 20), (N/A)\n\n\
+phy#1 (self-managed)\ncountry SK: DFS-UNSET\n\t(2402 - 2437 @ 40), (6, 22), (N/A), AUTO-BW\n\n\
+phy#0\ncountry 99: DFS-UNSET\n\t(2402 - 2482 @ 40), (6, 20), (N/A)\n";
+
+    #[test]
+    fn the_phy_regulatory_section_is_read() {
+        assert_eq!(parse_phy_regdom(REG, 1), Some((true, "SK".into())));
+        assert_eq!(parse_phy_regdom(REG, 0), Some((false, "99".into())));
+        assert_eq!(parse_phy_regdom(REG, 2), None);
+        // The LAR bypass: the phy has no section of its own.
+        assert_eq!(parse_phy_regdom("global\ncountry SK: DFS-ETSI\n", 1), None);
+    }
+
+    #[test]
+    fn the_ftm_responder_is_offered_only_when_asked() {
+        let off = hostapd_config(&ap("he"), Band::Ghz5, 149, WidthCfg::W80).unwrap();
+        assert!(!off.contains("ftm_responder"));
+        let mut a = ap("he");
+        a.ftm_responder = true;
+        let on = hostapd_config(&a, Band::Ghz5, 149, WidthCfg::W80).unwrap();
+        assert!(on.lines().any(|l| l == "ftm_responder=1"));
+    }
+
+    #[test]
+    fn power_save_state_is_read_off_iw() {
+        assert_eq!(parse_power_save("Power save: on\n"), Some("on"));
+        assert_eq!(parse_power_save("Power save: off"), Some("off"));
+        assert_eq!(parse_power_save("command failed"), None);
+    }
+
+    #[test]
+    fn transmit_power_is_read_off_iw() {
+        let text = "Interface ap0\n\ttype AP\n\ttxpower 13.00 dBm\n";
+        assert_eq!(parse_tx_power_dbm(text), Some(13.0));
+        assert_eq!(parse_tx_power_dbm("Interface ap0\n"), None);
+    }
+
+    #[test]
+    fn ap_info_is_read_off_iw() {
+        let text = "Interface ap0\n\tifindex 6\n\taddr 24:eb:16:e3:68:3c\n\tssid monad-ap-test\n\ttype AP\n\twiphy 1\n\tchannel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz\n";
+        let (is_ap, ssid, addr) = parse_ap_info(text);
+        assert!(is_ap);
+        assert_eq!(ssid.as_deref(), Some("monad-ap-test"));
+        assert_eq!(addr.as_deref(), Some("24:eb:16:e3:68:3c"));
+    }
+}

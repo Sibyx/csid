@@ -203,6 +203,10 @@ v2_key() {
 
 command -v jq >/dev/null || { echo "csid-sync: jq not installed (needed for the v2 key)" >&2; exit 1; }
 
+# The one definition of what may stay off the bucket, shared with csid-prune.
+# shellcheck source=csid-withhold.sh
+source "${BASH_SOURCE[0]%/*}/csid-withhold.sh"
+
 # The `.synced` marker. Two lines, both greppable, because this file plus
 # metadata.json is the on-node index of what has left the spool — and `key=` is
 # now the ONLY statement of where a session went. csid-prune reads it back
@@ -227,12 +231,26 @@ has_payload() {
                 ! -name metadata.json ! -name .synced -print -quit 2>/dev/null)" ]]
 }
 
-# Every local file present in the bucket at the same size.
+# Every local file present in the bucket at the same size, except the withheld
+# ones passed as extra rclone filter flags (csid-withhold.sh).
 verified() {
-    rclone check "$1" "$2" --one-way --size-only --exclude '.synced' \
+    local dir="$1" dest="$2"
+    shift 2
+    rclone check "$dir" "$dest" --one-way --size-only --exclude '.synced' "$@" \
         --retries 1 --low-level-retries 1 --contimeout 5s --timeout 20s \
         >/dev/null 2>&1
 }
+
+# The withheld files of one directory as rclone flags, into WITHHOLD_ARGS.
+# `${WITHHOLD_ARGS[@]+...}` at every use: bash 3.2 calls an empty array unbound.
+set_withhold_args() {
+    local a
+    WITHHOLD_ARGS=()
+    while IFS= read -r a; do
+        WITHHOLD_ARGS+=("$a")
+    done < <(withhold_excludes_sync "$1" "$2" | withhold_exclude_args)
+}
+WITHHOLD_ARGS=()
 
 # The attempt ledger (see the header). One file per directory, holding the
 # number of copies that started and have not returned. It lives OUTSIDE the
@@ -318,7 +336,10 @@ for dir in "$SPOOL"/*/; do
         # Stripped by prune: only the index is left and nothing can be lost.
         has_payload "$dir" || continue
         dest="s3:${BUCKET}/$(sed -n 's/^key=//p' "$dir/.synced" | head -1)"
-        verified "$dir" "$dest" && continue
+        # A withheld file that is accepted or still waiting is not "missing";
+        # one rejected or past its wait is, and the copy below ships it.
+        set_withhold_args "$dir" "$dest"
+        verified "$dir" "$dest" ${WITHHOLD_ARGS[@]+"${WITHHOLD_ARGS[@]}"} && continue
         # The bucket does not hold every local byte. Copy again to the SAME key
         # (copy --checksum moves only what differs) and refresh the marker.
         if ! begin_copy "$session"; then
@@ -329,7 +350,7 @@ for dir in "$SPOOL"/*/; do
         draw_bwlimit
         echo "csid-sync: re-shipping $session -> $dest (bucket did not match the spool)$BW_NOTE"
         t_copy=$SECONDS
-        if rclone copy --checksum --exclude '.synced' ${BW_ARGS[@]+"${BW_ARGS[@]}"} "$dir" "$dest"; then
+        if rclone copy --checksum --exclude '.synced' ${WITHHOLD_ARGS[@]+"${WITHHOLD_ARGS[@]}"} ${BW_ARGS[@]+"${BW_ARGS[@]}"} "$dir" "$dest"; then
             end_copy "$session"
             write_marker "$dir" "${dest#"s3:${BUCKET}/"}"
             echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"
@@ -377,6 +398,11 @@ for dir in "$SPOOL"/*/; do
         continue
     fi
 
+    # Claims for the files this node may withhold (csid-withhold.sh): a closed
+    # directory only, which is all this point of the loop ever sees.
+    withhold_prepare "$dir"
+    set_withhold_args "$dir" "$dest"
+
     if ! begin_copy "$session"; then
         quarantined=$((quarantined + 1))
         # Now, not only at the end of the pass: the pass that quarantines a
@@ -396,7 +422,7 @@ for dir in "$SPOOL"/*/; do
     # windows (IP-183). Without this line the end was the next csid-sync line, which
     # comes 53-61 s late on monad05 because the loop walks the rest of the spool.
     t_copy=$SECONDS
-    if rclone copy --checksum --exclude '.synced' ${BW_ARGS[@]+"${BW_ARGS[@]}"} "$dir" "$dest"; then
+    if rclone copy --checksum --exclude '.synced' ${WITHHOLD_ARGS[@]+"${WITHHOLD_ARGS[@]}"} ${BW_ARGS[@]+"${BW_ARGS[@]}"} "$dir" "$dest"; then
         end_copy "$session"
         write_marker "$dir" "$key"
         echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"

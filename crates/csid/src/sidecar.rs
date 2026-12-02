@@ -144,23 +144,24 @@ pub struct SurveyMeta {
 /// measurement, and a reader must not have to guess which they hold. So the
 /// selection in force is recorded whether or not any of it is set.
 ///
-/// **Every field here is currently `None`, and that is the finding, not an
-/// omission.** `csiscope` scopes each analytical panel to one record class in
-/// software because the radio was told to report everything from everyone. The
-/// driver has supported `csi_frame_types` and `csi_rate_n_flags_val`/`_mask`
-/// the whole time (`debugfs::knob` names all nine parameters and csid drives
-/// four). Driving them is Phase 4. Recording the state is this phase, so the
-/// archive gains a clean boundary: every file from 0.2.0 onward *declares* that
-/// no PHY selection was in force, instead of leaving it unrecoverable.
+/// From csid 0.2.0 to 0.4.1 every field here was `None`: csid recorded the
+/// state but never drove the selection, so the archive of those versions
+/// *declares* that no selection was in force. From 0.5.0 csid drives
+/// `csi_frame_types` and `csi_rate_n_flags_val`/`_mask` from
+/// `radio.frame_types`, `radio.phy_filter` and `radio.width_filter`, and it
+/// writes them on every session, open values included, because the driver
+/// keeps them between sessions. A field stays `None` when its selection is
+/// open (all frame types, every rate), so an unfiltered 0.5.0 session keeps
+/// the [`NO_FILTER`] fingerprint and pools with the older archive.
 ///
 /// The other two selection knobs csid does drive are not repeated here —
 /// `csi_interval` is `radio.interval_us` and `csi_addresses` is
 /// `radio.mac_filter`. One fact belongs in one field.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FilterMeta {
-    /// `csi_frame_types` — 802.11 frame-type bitmap. `None` = not driven.
+    /// `csi_frame_types` — 802.11 frame-type bitmap. `None` = every type.
     pub frame_types: Option<u64>,
-    /// `csi_rate_n_flags_val` — collect only for this PHY. `None` = not driven.
+    /// `csi_rate_n_flags_val` — collect only for this PHY. `None` = every rate.
     pub rate_n_flags_val: Option<u32>,
     /// `csi_rate_n_flags_mask` — which bits of the above are compared.
     pub rate_n_flags_mask: Option<u32>,
@@ -185,10 +186,19 @@ pub const NO_FILTER: &str = "no-filter";
 impl FilterMeta {
     /// The filter csid actually put in force for this session.
     ///
-    /// Takes the config so the signature does not change when Phase 4 begins
-    /// populating it — only the body does, and no reader has to be revisited.
-    pub fn resolve(_cfg: &ExperimentConfig) -> Self {
-        let f = FilterMeta::default();
+    /// The same two functions compute it as the knob writes in the engine,
+    /// so the record and the radio cannot disagree.
+    pub fn resolve(cfg: &ExperimentConfig) -> Self {
+        let mask = crate::config::frame_type_mask(&cfg.radio.frame_types).unwrap_or(u64::MAX);
+        let (rate_mask, rate_value) =
+            crate::config::rate_filter(&cfg.radio.phy_filter, cfg.radio.width_filter)
+                .unwrap_or((0, 0));
+        let f = FilterMeta {
+            frame_types: (mask != u64::MAX).then_some(mask),
+            rate_n_flags_val: (rate_mask != 0).then_some(rate_value),
+            rate_n_flags_mask: (rate_mask != 0).then_some(rate_mask),
+            ..FilterMeta::default()
+        };
         FilterMeta {
             fingerprint: f.compute_fingerprint(),
             ..f
@@ -322,6 +332,13 @@ pub struct SummaryMeta {
     /// Injector totals — present only for `capture.mode = "inject"` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject: Option<InjectSummary>,
+    /// Paced link stream totals — present only when `[link].traffic_hz > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_traffic: Option<LinkTrafficSummary>,
+    /// 802.11bf-shaped sensing: setup, datagram counts and the label join —
+    /// present only when `[sensing].enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing: Option<crate::sensing::SensingSummary>,
     /// BLE co-capture health — present only when `[ble].enabled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ble: Option<BleSummary>,
@@ -381,6 +398,62 @@ pub struct TransmitterCensus {
 pub struct TransmitterCount {
     pub mac: String,
     pub records: u64,
+}
+
+/// The link of an associated capture as it stood when the session opened.
+///
+/// Each value that the radio decides is read back, not copied from the
+/// profile: the country, the transmit power and the power-save state are
+/// what the interface reported, so a profile that asked for 13 dBm and got
+/// 22 says so here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkMeta {
+    /// `ap` or `sta`.
+    pub role: String,
+    /// The interface the link runs on (`ap0` for an access point).
+    pub interface: String,
+    /// Whether csid brought the link up itself (`[ap].manage`, `[sta].manage`).
+    pub managed: bool,
+    /// `[ap].phy` of a managed access point: `ht`, `vht` or `he`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phy: Option<String>,
+    /// `[ap].regulatory` of a managed access point: `scan`, `country`, `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regulatory: Option<String>,
+    /// `[ap].ftm_responder` of a managed access point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ftm_responder: Option<bool>,
+    /// Whether the capture radio is self-managed (LAR on), read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_managed: Option<bool>,
+    /// The country the capture radio holds, read back (`00` = none learned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// `[sta].power_save` of a managed station.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_save: Option<bool>,
+    /// `[link].tx_power_dbm` as asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_power_dbm_set: Option<u32>,
+    /// The transmit power the interface reported after setup, in dBm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_power_dbm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Commanded datagram rate to `peer`; `0` = no stream.
+    pub traffic_hz: u32,
+    pub payload_bytes: usize,
+}
+
+/// What the paced link stream actually did (`sent` is datagrams handed to the
+/// socket, not frames on air — the same caveat as [`InjectSummary::sent`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkTrafficSummary {
+    pub sent: u64,
+    pub errors: u64,
+    pub skipped: u64,
 }
 
 /// What the injector actually did, for delivery-ratio analysis downstream
@@ -597,6 +670,21 @@ pub struct Sidecar {
     /// is distinct from [`NO_FILTER`] — "not recorded" is not "nothing filtered".
     #[serde(default)]
     pub filter: FilterMeta,
+    /// `capture.mode`: `passive`, `inject`, `sta` or `ap`. Absent in every
+    /// sidecar before csid 0.5.0, where the presence of `inject` and
+    /// `radio.observed` told the first three apart. From 0.5.0 `ap` is also
+    /// `observed`, so this field is the one to read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_mode: Option<String>,
+    /// The link of an associated capture (`sta` or `ap`), csid 0.5.0+.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkMeta>,
+    /// What this file's container holds of the sensing labels (`SENSING`,
+    /// TLV `0x30`), csid 0.5.0+. Set on a segment sidecar and on the root of an
+    /// unsegmented session, the two places a container is written. Absent: the
+    /// writer did not label, so a record without `SENSING` says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing_labels: Option<crate::sensing::LabelsMeta>,
     pub environment: EnvironmentMeta,
     pub started_at: String,
     pub ended_at: Option<String>,
@@ -739,6 +827,10 @@ impl Sidecar {
             census,
             survey,
             filter: FilterMeta::resolve(cfg),
+            capture_mode: Some(cfg.capture.mode.clone()),
+            // Filled by the engine once the link is up and read back.
+            link: None,
+            sensing_labels: None,
             environment: capture_environment(global, &cfg.radio.interface),
             started_at: rfc3339_utc(util::now_unix()),
             ended_at: None,
@@ -1055,6 +1147,29 @@ width = "HT20"
         assert!(f.frame_types.is_none());
         assert!(f.rate_n_flags_val.is_none());
         assert!(f.rate_n_flags_mask.is_none());
+    }
+
+    /// From 0.5.0 a selection in the profile is the selection on record, and
+    /// it leaves the unfiltered pool.
+    #[test]
+    fn a_filtered_capture_records_its_selection() {
+        let cfg: ExperimentConfig = toml::from_str(
+            r#"
+[radio]
+interface = "wlp1s0"
+channel = 149
+width = "80MHz"
+frame_types = ["qos-data"]
+phy_filter = "he"
+"#,
+        )
+        .unwrap();
+
+        let f = FilterMeta::resolve(&cfg);
+        assert_eq!(f.frame_types, Some(1 << 34));
+        assert_eq!(f.rate_n_flags_mask, Some(0x700));
+        assert_eq!(f.rate_n_flags_val, Some(0x400));
+        assert_ne!(f.fingerprint, NO_FILTER);
     }
 
     /// Two differently-filtered captures must not land in one poolable group.

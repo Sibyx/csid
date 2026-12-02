@@ -126,6 +126,10 @@ pub struct FastRecord {
     vendor_hdr: Option<Vec<u8>>,
     iq: Vec<i16>,
     node: Vec<(String, i64)>,
+    /// `SENSING` (0x30) as `(kind, setup_id, instance_id, offset_us,
+    /// peer_tx_unix_ns)`, or `None`. The Python layer rebuilds `SensingLabel`.
+    #[pyo3(get)]
+    sensing: Option<(u8, u16, u64, i32, u64)>,
 }
 
 #[pymethods]
@@ -218,6 +222,15 @@ impl FastRecord {
             vendor_hdr: r.vendor_hdr,
             iq: r.iq,
             node,
+            sensing: r.sensing.map(|s| {
+                (
+                    s.kind,
+                    s.setup_id,
+                    s.instance_id,
+                    s.offset_us,
+                    s.peer_tx_unix_ns,
+                )
+            }),
         }
     }
 }

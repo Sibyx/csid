@@ -249,6 +249,89 @@ fi
 check_exists "$S/stripped-seg0001/metadata.json" "no payload: index still kept"
 check_exists "$S/stripped-seg0001/.synced"       "no payload: marker still kept"
 
+echo "test 13: a withheld file is stripped only once the bucket ACCEPTED its rebuild (csid-withhold.sh)"
+# A stub whose `check` passes only when every local file, minus the excluded
+# ones, is in REMOTE_FILES: the bucket holds everything except capture.raw.
+STUBW="$TMP/stubw"; mkdir -p "$STUBW"
+cat > "$STUBW/rclone" <<'STUBEOF'
+#!/usr/bin/env bash
+verb="$1"; shift
+if [[ "$verb" == "lsf" ]]; then
+    [[ "${LSF_FAILS:-0}" == "1" ]] && exit 1
+    [[ -n "${LSF_OUT:-}" ]] && printf '%s\n' $LSF_OUT
+    exit 0
+fi
+local_dir=""; excl=" "; skip=0
+for a in "$@"; do
+    if [[ $skip -eq 1 ]]; then skip=0; excl="$excl${a#/} "; continue; fi
+    [[ "$a" == --exclude ]] && { skip=1; continue; }
+    [[ "$a" == -* ]] && continue
+    [[ -z "$local_dir" ]] && local_dir="$a"
+done
+for f in "$local_dir"/* "$local_dir"/.[!.]*; do
+    [[ -f "$f" ]] || continue
+    n="$(basename "$f")"
+    [[ "$excl" == *" $n "* ]] && continue
+    [[ " $REMOTE_FILES " == *" $n "* ]] || exit 1
+done
+exit 0
+STUBEOF
+chmod +x "$STUBW/rclone"
+
+make_withheld_dir() {
+    local d="$1"
+    rm -rf "$d"; mkdir -p "$d"
+    printf '%*s' 4096 '' > "$d/capture.raw"
+    printf '%s  4096\n' "$(printf '%*s' 4096 '' | sha256sum | cut -d' ' -f1)" > "$d/capture.raw.sha256"
+    printf '%*s' 2048 '' > "$d/capture.csiq.zst"
+    echo '{"status":"complete"}' > "$d/metadata.json"
+    printf 'synced_at=2026-12-01T00:00:00+00:00\nkey=captures/v2/session=w/segment=0001/\n' > "$d/.synced"
+    touch_ago "$d/.synced" 4320
+}
+run_prune_w() {
+    env PATH="$STUBW:$PATH" CSID_SPOOL="$1" CSID_HOSTNAME=monadXX \
+        CSID_PRUNE_GRACE_DAYS=1 CSID_PRUNE_MIN_FREE_GB="${FLOOR:-0}" CSID_PRUNE_VERIFY=1 \
+        CSID_S3_BUCKET=monad-knowledge CSID_S3_ENDPOINT=https://example.invalid \
+        CSID_S3_ACCESS_KEY=k CSID_S3_SECRET_KEY=s \
+        CSID_WITHHOLD="${WITHHOLD:-1}" LSF_OUT="${LSF_OUT:-}" LSF_FAILS="${LSF_FAILS:-0}" \
+        REMOTE_FILES="metadata.json capture.raw.sha256 capture.csiq.zst" \
+        bash "$PRUNE" >/dev/null 2>&1
+}
+
+S="$TMP/w"; make_withheld_dir "$S/w-seg0001"
+LSF_OUT="capture.raw.accepted" run_prune_w "$S"
+check_gone   "$S/w-seg0001/capture.raw"      "accepted: raw stripped although the bucket has no copy"
+check_gone   "$S/w-seg0001/capture.csiq.zst" "accepted: the rest stripped as usual"
+check_exists "$S/w-seg0001/metadata.json"    "accepted: index kept"
+
+make_withheld_dir "$S/w-seg0001"
+run_prune_w "$S"
+check_exists "$S/w-seg0001/capture.raw" "no verdict yet: raw kept"
+
+make_withheld_dir "$S/w-seg0001"
+LSF_OUT="capture.raw.rejected" run_prune_w "$S"
+check_exists "$S/w-seg0001/capture.raw" "rejected: raw kept until it is uploaded"
+
+make_withheld_dir "$S/w-seg0001"
+LSF_OUT="capture.raw.accepted" LSF_FAILS=1 run_prune_w "$S"
+check_exists "$S/w-seg0001/capture.raw" "bucket unreachable: nothing counts as accepted"
+
+make_withheld_dir "$S/w-seg0001"
+printf 'more' >> "$S/w-seg0001/capture.raw"
+LSF_OUT="capture.raw.accepted" run_prune_w "$S"
+check_exists "$S/w-seg0001/capture.raw" "raw changed after its claim: the acceptance does not cover it"
+
+make_withheld_dir "$S/w-seg0001"
+LSF_OUT="capture.raw.accepted" WITHHOLD=0 run_prune_w "$S"
+check_exists "$S/w-seg0001/capture.raw" "withhold switched off: an acceptance alone strips nothing"
+
+make_withheld_dir "$S/w-seg0001"
+set +e
+FLOOR=999999 run_prune_w "$S"; rc=$?
+set -e
+check_exists "$S/w-seg0001/capture.raw" "pressure: a waiting raw is never stripped"
+if [[ $rc -ne 0 ]]; then pass "pressure with a waiting raw: unreachable floor still exits non-zero"; else fail "floor not reported"; fi
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "csid-prune: all invariants hold"

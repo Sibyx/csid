@@ -69,7 +69,7 @@ interval_us = 0               # 0 = unthrottled; otherwise a rate cap
 mac_filter  = []              # source-MAC allowlist; empty = all
 
 [capture]
-mode     = "passive"          # "passive" | "inject" (paced illumination, see [inject]) | "sta" (associated, see [sta])
+mode     = "passive"          # "passive" | "inject" (paced illumination, see [inject]) | "sta" (associated, see [sta]) | "ap" (own access point, see [ap])
 duration = "30m"              # omit to run until stopped
 
 # Frame census — who is on the air, from the raw 802.11 header, per minute.
@@ -138,6 +138,26 @@ on_close = true               # also write capture.csiq when the session ends
 | `width` | enum | Validated against the band: 2.4 GHz permits NOHT/HT20/HT40±only. |
 | `interval_us` | int | Rate cap. `0` = unthrottled (~608 Hz ceiling on a busy 20 MHz channel); `10000` → ~88 Hz; `100000` → ~9.8 Hz. |
 | `mac_filter` | string[] | `csi_addresses` debugfs knob. Empty clears the filter. |
+| `frame_types` | string[] | 0.5.0. Frame types the firmware collects CSI for, by name: `assoc-req`, `assoc-resp`, `probe-req`, `probe-resp`, `beacon`, `disassoc`, `auth`, `deauth`, `action`, `action-noack`, `trigger`, `bf-report-poll`, `ndpa`, `block-ack-req`, `block-ack`, `ps-poll`, `rts`, `cts`, `ack`, `data`, `null`, `qos-data`, `qos-null`. Bit `(subtype << 2) \| type` of the 64-bit `csi_frame_types`, as the driver header describes it. **The mapping is not confirmed on hardware** (see below). Empty = every type. |
+| `phy_filter` | string | 0.5.0. `cck`, `legacy`, `ht`, `vht`, `he` or `eht`: collect only frames of that PHY (`rate_n_flags` bits 10..8, version 2 layout). Empty = every PHY. |
+| `width_filter` | int | 0.5.0. `20`, `40`, `80` or `160`: collect only frames of that width (`rate_n_flags` bits 13..11). Absent = every width. |
+
+From 0.5.0 csid writes `csi_frame_types` and `csi_rate_n_flags_mask`/`_val` on
+**every** session, open values included, and puts them back to open on every exit,
+error paths included: the driver keeps them between sessions, and csid 0.4.1 never
+writes them. The selection in force is in the sidecar `filter` block; an unfiltered
+session keeps the `no-filter` fingerprint.
+
+On hardware, 2026-12-02 (monad02 access point, monad03 station, ch149):
+
+| Filter | Result |
+|---|---|
+| `width_filter = 80` alone, access point | 3,636 of 3,637 records HE80 996-tone from the station; one 52-tone record from the receiver fill address passed |
+| `phy_filter = "he"` with `frame_types = ["qos-data"]`, station | every 52-tone legacy record removed, HE records kept |
+| `frame_types = ["beacon"]` alone, station | HE data records from the access point fell from about 100 Hz to 6.2 Hz but did not vanish; legacy records 0.85 Hz against a 10 Hz beacon rate. **Not the named type only.** |
+
+`phy_filter` and `width_filter` select as documented. `frame_types` selects
+something, but not exactly the named types; treat it as unconfirmed.
 
 Wide widths (80/160 MHz) require a centre frequency. `csid` derives it from the
 built-in channel-group tables and **rejects a channel that is not a member of a
@@ -148,7 +168,7 @@ valid group**, so an impossible capture fails at `validate` time. Run
 
 | Key | Type | Notes |
 |---|---|---|
-| `mode` | string | `passive` (ambient traffic) or `inject` (passive capture **plus** the paced monitor-mode injector configured under `[inject]`). |
+| `mode` | string | `passive` (ambient traffic), `inject` (passive capture **plus** the paced monitor-mode injector configured under `[inject]`), `sta` (associated client, `[sta]`) or `ap` (this node's own access point, `[ap]`). The sidecar records it as `capture_mode` from 0.5.0. |
 | `duration` | duration | Human format: `30s`, `10m`, `4h`. Omit to run until stopped. systemd's `RuntimeMaxSec` remains the outer bound. |
 
 ### `[inject]` (only read when `capture.mode = "inject"`)
@@ -157,8 +177,11 @@ Transmits paced 802.11 data frames on the monitor interface — the campaign's
 illumination source. Replaces the hostapd soft-AP arm, whose multicast queue
 released frames in beacon-aligned bunches (measured 2026-07-27: inter-arrival
 p50 15.3 ms at a commanded 40 ms, CV 2.6); injection leaves only CSMA between
-the pacing loop and the air. Works on any band the radio can tune — including
-5 GHz, where the iax firmware crashes in AP mode. The payload carries a
+the pacing loop and the air. Works on any band the radio can tune, including
+5 GHz with the fleet's default driver (`lar_disable=1`), where the iax firmware
+asserts on an access-point start. (With patch 0024 and `lar_disable=0` a 5 GHz
+access point does run, see `[ap]`; injection on a channel the firmware then
+keeps NO-IR is refused by mac80211, so a capture node keeps the default.) The payload carries a
 sequence number and TX wallclock stamp, and the close-time sidecar records
 `summary.inject = {sent, errors, skipped}`, so the receiver-side delivery
 fraction is `receiver records ÷ sent`.
@@ -330,7 +353,7 @@ must be read from the frame itself, in user space. This is that census.
 
 | Key | Type | Notes |
 |---|---|---|
-| `enabled` | bool | Off by default. One `AF_PACKET` socket and one thread on the monitor interface, shared code with `[timesync]`. Not available with `capture.mode = "sta"`. |
+| `enabled` | bool | Off by default. One `AF_PACKET` socket and one thread on the monitor interface, shared code with `[timesync]`. Not available with `capture.mode = "sta"` or `"ap"`. |
 | `top_n` | int | Busiest transmitters and beaconing BSSIDs named in `summary.census`. Default 32. |
 | `max_transmitters` | int | Distinct transmitters tracked for the session total; beyond it `distinct_capped` is set rather than the table growing without bound on a channel full of randomised addresses. Default 4096. |
 
@@ -365,14 +388,139 @@ is commanded: the link owns the channel and the width, both are read off the
 association (`iw link`, `iw info`) and the sidecar marks
 `radio.observed = true` with the `bssid` and `ssid` that owned them.
 `[radio].channel` and `[radio].width` are required by the schema and **not
-read** in this mode. `[timesync]` and `[census]` are refused, because both
-need the monitor interface. The supplicant is not csid's.
+read** in this mode unless csid associates itself (`manage = true`), where
+`channel` pins the frequency. `[timesync]` and `[census]` are refused, because
+both need the monitor interface.
 
 | Key | Type | Notes |
 |---|---|---|
 | `require_assoc` | bool | Default `true`: an interface that is not associated fails the session at setup. `false` waits up to a minute for the supplicant, then fails. An empty capture that looks like a quiet channel is the failure this refuses. |
-| `ssid` | string | Refuse a link to any other SSID. Empty accepts whatever is associated. |
+| `ssid` | string | Refuse a link to any other SSID. Empty accepts whatever is associated. Required with `manage`. |
 | `bssid` | string | Refuse a link to any other BSSID. Empty accepts whatever is associated. |
+| `manage` | bool | 0.5.0. Default `false`: the supplicant is the operator's. `true`: csid runs its own `wpa_supplicant` on `[radio].interface` (WPA2-PSK, `scan_freq`/`freq_list` pinned to `[radio].channel`), waits up to 45 s for `CTRL-EVENT-CONNECTED`, and stops it at close. |
+| `passphrase` | string | 0.5.0. WPA2 passphrase, 8..=63 ASCII. Never written to the sidecar. |
+| `power_save` | bool | 0.5.0. Default `false`. In one pair of whole-session counts (monad03 to monad02, 2026-12-02) the access point recorded 408 CSI records for 2,014 station datagrams with power save on, and 2,146 for 2,013 with it off. That is consistent with power save batching the station's frames into fewer PPDUs; n = 1. |
+
+### `[ap]` — access-point capture (only read when `capture.mode = "ap"`)
+
+0.5.0. CSI from the frames the stations of **this** node's own access point
+send it. No monitor interface is created; the channel and width are read off
+the access point (`iw info` on `[ap].interface`) and the sidecar marks
+`radio.observed = true` with its BSSID and SSID. `[timesync]` and `[census]` are
+refused.
+
+**Driver prerequisite.** The AX210 runs a 5 GHz access point only with the iax
+driver built with monad-knowledge patch 0024 and loaded with
+`options iwlwifi lar_disable=0`. The fleet's capture default (`lar_disable=1`,
+the upstream IAX bypass) leaves the regulatory domain to the kernel, the
+firmware keeps every 5 GHz channel closed to an access point, and the session
+fails at the warm-up with the reason. `csid regdom` shows the state.
+
+**What `manage = true` does, in this order, and why.** Measured on monad02,
+2026-12-02, firmware 78:
+
+1. Brings `[radio].interface` up and keeps it up. The firmware restarts when the
+   last interface of the radio goes down.
+2. Creates `[ap].interface` (type AP) on the same radio. `hostapd` on the station
+   interface itself cycles it; with a scan-learned country the channel is NO-IR
+   again before the first beacon.
+3. Warms the regulatory state up until the channel may initiate radiation. After
+   a firmware start every 5 GHz channel is NO-IR. `scan` scans on the station
+   interface (one scan sufficed); `country` sends the country with the vendor
+   command; `none` only checks. For SK both opened channels 149-165 and left
+   36-48 NO-IR (`IR-CONCURRENT`) and 52-144 radar. A vendor-set country is
+   replayed by the driver after a firmware restart, until reboot; a
+   scan-learned one is not.
+4. Runs `hostapd` (WPA2-PSK) and waits for the beacon, then reads the access
+   point back.
+
+All of it is undone at close, and on every error path.
+
+| Key | Type | Notes |
+|---|---|---|
+| `manage` | bool | Default `false`: observe an access point that already beacons on `interface`. |
+| `interface` | string | Default `ap0`. Must differ from `[radio].interface`. |
+| `ssid` | string | Required with `manage`. In observe mode, refuses an access point with any other SSID. |
+| `passphrase` | string | WPA2, 8..=63 ASCII. Never written to the sidecar. |
+| `phy` | string | Default `he`. `ht`, `vht` or `he`: the highest generation offered. |
+| `regulatory` | string | Default `scan`. `scan`, `country` or `none`. |
+| `country` | string | Two capitals, required with `regulatory = "country"`. |
+| `warmup_timeout_s` | int | Default 45, 5..=300. |
+| `ftm_responder` | bool | Default `false`. `ftm_responder=1` in hostapd: answer 802.11mc FTM ranging requests. On 2026-12-02 a monad03 AX210 ranged to the monad02 access point (`iw dev wlp1s0 measurement ftm_request`, request line `<bssid> bw=80 cf=5745 cf1=5775 asap ftms_per_burst=8`): status SUCCESS, raw RTT 151,911 and 154,700 ps at 8.27 m surveyed, so uncalibrated by about 98 ns. csid does not run the initiator. |
+
+`[radio].channel` and `[radio].width` set the access point (HT20, HT40±, 80MHz
+on 5 GHz; 160 MHz is refused). An 80 MHz HE access point on ch149 centres on
+5775 MHz (`vht_oper_centr_freq_seg0_idx = 155`).
+
+### `[link]` — address, traffic and power of an associated capture
+
+0.5.0. Read in `sta` and `ap` mode, refused in the others.
+
+| Key | Type | Notes |
+|---|---|---|
+| `address` | string | IPv4 CIDR put on the link interface for the session (`ap0` in `ap` mode). Removed at close. |
+| `peer` | string | IPv4 address of the other end. |
+| `traffic_hz` | int | UDP datagrams per second to `peer`:9, 0..=2000. Absolute-deadline pacing, missed slots skipped. The socket is bound to `address`, so the stream cannot leave through the management radio. Totals in `summary.link_traffic`. |
+| `payload_bytes` | int | Default 200, 16..=1400. |
+| `tx_power_dbm` | int | Fixed transmit power, 0..=30. The AX210 firmware lists 22 dBm for every 5 GHz channel; the kernel database allows 13 dBm in SK on 5725-5875 MHz. Set it on both ends. Read back into `link.tx_power_dbm`. |
+
+**What the paced stream gives.** An idle link carries beacons and little else.
+With a stream on both ends (monad02 access point, monad03 station, ch149 80 MHz
+HE, 2026-12-02), each end recorded about one CSI record per datagram: 102.1 Hz
+at the access point for 100 Hz sent, 203.2 Hz for 200 Hz. The rate control
+chooses the PPDU width per frame and it varied between runs: 996-tone HE80
+records at 93 Hz in one, 242/484-tone HE20/HE40 in the next. Records are 2×1,
+or 2×2 when the sender used two streams. The width is not commanded in 0.5.0.
+
+**Pinning the rate does not help on this link.** The driver exposes a per-station
+`fixed_rate` file (`/sys/kernel/debug/ieee80211/phyN/netdev:<if>/stations/<mac>/fixed_rate`,
+a `rate_n_flags` version 2 word). Pinning HE 80 MHz two streams on both ends, at MCS 3
+(`0x1D413`) and then MCS 0 (`0x1D410`), cut delivery from about 102 Hz to 2–4 Hz on both
+ends at −80 dBm, and the traffic thread skipped about 2,700 slots. csid 0.5.0 therefore
+leaves the rate to rate control and does not expose the knob.
+
+The transmit power and the power-save state set for a session are put back at close
+(`txpower auto`, and the power-save state found before the session).
+
+A profile pair that ran on 2026-12-02:
+
+```toml
+# access point (monad02)
+[radio]
+interface = "wlp1s0"
+channel   = 149
+width     = "80MHz"
+[capture]
+mode = "ap"
+[ap]
+manage     = true
+ssid       = "monad-ap-test"
+passphrase = "<8..63 characters>"
+regulatory = "country"
+country    = "SK"
+[link]
+address      = "192.168.77.1/24"
+peer         = "192.168.77.2"
+traffic_hz   = 100
+tx_power_dbm = 13
+
+# station (monad03)
+[radio]
+interface = "wlp1s0"
+channel   = 149
+width     = "80MHz"
+[capture]
+mode = "sta"
+[sta]
+manage     = true
+ssid       = "monad-ap-test"
+passphrase = "<same>"
+[link]
+address      = "192.168.77.2/24"
+peer         = "192.168.77.1"
+traffic_hz   = 100
+tx_power_dbm = 13
+```
 
 ### `[stream]`
 
@@ -414,6 +562,8 @@ Series: `csid_burst_inj_rssi_sd_db{quantile="0.75"|"0.9"}` (dB), `csid_burst_win
 ├── time_transfer.jsonl # time-transfer log      (if [timesync].enabled)
 ├── time_transfer.parquet # time-transfer interchange
 ├── markers.jsonl       # block boundaries       (if `csid marker` was used)
+├── sensing.csv         # sensing ledger         (if [sensing].enabled)
+├── sensing-labels.csv  # CSI record → setup/instance labels (if [sensing].enabled)
 └── metadata.json       # the sidecar — full provenance
 ```
 
@@ -425,3 +575,104 @@ Series: `csid_burst_inj_rssi_sd_db{quantile="0.75"|"0.9"}` (dB), `csid_burst_win
 | `NOTIFY_SOCKET` | Set by systemd; enables `sd_notify`. Absent → no-op. |
 | `WATCHDOG_USEC` | Set by systemd `WatchdogSec=`; `csid` pings at a third of it. |
 | `JOURNAL_STREAM` | Set by systemd; selects structured journald logging over stderr. |
+
+## 802.11bf-shaped sensing: `[sensing]`
+
+Only read with `capture.mode = "ap"` or `"sta"`, on a link with `[link].address` and
+`[link].peer`. Off unless `enabled = true`.
+
+IEEE 802.11bf splits a measurement into a setup, paced measurement instances and a
+termination. One station is the initiator, the other the responder, and each setup
+and each instance has an ID. csid keeps that structure and carries it in UDP datagrams
+on the link: a setup request (the parameters), a setup response, one SI2SR sounding
+per instance, one SR2SI sounding back (with `exchange = "both"`), and the termination.
+The standard's NDP sounding, its NDPA and its SIFS timing live in firmware and are not
+reachable from the host, so each sounding here is an ordinary QoS data frame whose PHY
+and width the link's rate control picks. It is 802.11bf-shaped, not compliant.
+
+Either end may initiate. The access point as initiator resembles the standard's
+trigger-based case, the station as initiator its non-trigger-based case. Run one
+session on each end, the access point first. The initiator repeats its setup request
+until the responder answers, so the order of the two session starts is otherwise
+free.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | bool | `false` | Run a setup on this session's link. |
+| `role` | string | `"responder"` | `initiator` or `responder`. |
+| `exchange` | string | `"both"` | Initiator only. `si2sr`: initiator → responder soundings. `both`: the responder sounds back after each instance. The responder learns it from the setup. |
+| `rate_hz` | int | `100` | Initiator only. Instances per second, 1–500. |
+| `payload_bytes` | int | `200` | UDP payload of each datagram, 32–1400 (the 32-byte header included). |
+| `port` | int | `4950` | UDP port on both ends. |
+| `setup_timeout_s` | int | `60` | How long the initiator repeats its request before it gives up. A timeout leaves the session running with no instances and `setup = "timeout"`. |
+| `join_window_us` | int | `2000` | Half-width of the label join's window around the median delay. Must be below half an instance period. |
+
+`[link].traffic_hz` must be `0` with `[sensing]`: the instances are the paced stream,
+and a second stream would put unlabelled frames between them.
+
+### The labels
+
+Each end writes `sensing.csv` in the session root, a ledger of every sensing datagram
+it sent or received, stamped with host CLOCK_MONOTONIC and the wall clock. Each time
+csid exports a raw file — every segment as it seals, or the one root file of an
+unsegmented session at close — it joins that file's CSI records from the peer
+(transmitter MAC from the neighbour table) to the received datagrams. The labels go to
+three places:
+
+- **The container.** Each labelled record carries `SENSING` (TLV `0x30`, see
+  `CSIQ-format-v1.md`), and the container's session block carries a `sensing_labels`
+  group: what it holds, the join over its records, or the `error` that left it
+  unlabelled.
+- **`sensing-labels.csv`** in the session root, one row per label, for the lake
+  (`lake sensing` in monad-knowledge) and for a re-export.
+- **`summary.sensing`** in the root sidecar: the session totals.
+
+The ledger is read forward once per session (a byte cursor, the rule of the BLE
+slicer), so a 48-hour arm does not re-read it per segment.
+
+| Column | Meaning |
+|---|---|
+| `segment` | Segment index, empty on an unsegmented session. |
+| `unix_ts_ns`, `src_mac` | Name the record in `capture.raw` and the container. |
+| `mono_us` | Header offset 200, verbatim. A firmware timer, not host CLOCK_MONOTONIC (below). |
+| `ntone` | Tones of the record (52 / 242 / 484 / 996). |
+| `kind` | `si2sr`, `sr2si`, `setup_request`, `setup_response` or `termination`. |
+| `setup_id`, `instance_id` | The measurement setup and instance the frame belongs to. |
+| `offset_us` | Record delivery minus datagram `recv`, host time, whole µs. |
+| `peer_tx_unix_ns` | The sender's wall clock at send (another node's clock). |
+
+`csid export <segment or session dir>` rebuilds the labels from this file, so a
+re-derived container keeps them. If the file is gone, the container is written without
+labels and its `sensing_labels.error` says so.
+
+Size, measured on monad03 on 2026-12-02 over a 200 s session at 100 instances per second
+with `exchange = "both"`: the ledger held 40,134 lines in 2.79 MB (about 14 kB/s, 50 MB
+per hour) and the label file 19,984 lines in 1.88 MB (about 9.4 kB/s, 34 MB per hour).
+Both ship with the session root.
+
+A record from the peer that is not in the file is the link's other traffic (ARP, EAPOL,
+management). Its counts by tone are in `summary.sensing.join.unlabelled_by_tones`.
+
+The join converts each record's `unix_ts_ns` to host monotonic time through the
+ledger's own clock pairs, so a wall-clock step moves only the records next to it. It
+does not use the record's `mono_us`: in `ap` and `sta` sessions on monad02 and monad03
+(2026-12-02) that field counted microseconds from the moment the access point started
+its BSS, identically on both ends, and ran about 4 ppm slow against the host clock.
+
+On a WPA2 link the labels exist only at the two endpoints. A third node in monitor
+mode sees the transmitter address and an encrypted body.
+
+### The sidecar block
+
+`summary.sensing`: `role`, `setup` (`accepted`, `timeout` or `none`), `setup_id`,
+`exchange`, `rate_hz`, `peer_mac`, `sent` and `received` per kind (datagrams handed to
+or read from the socket, not frames on air), `ledger`, `labels_file`, and `join`:
+`peer_records`, `labelled`, `duplicate` (a second record inside a datagram's window),
+`unlabelled`, `events_without_record` (a datagram with no CSI record), the offset
+quantiles, and `labelled_by_tones`, `unlabelled_by_tones` and `duplicate_by_tones`.
+`window_us` is the window the join used: a responder caps the configured one below
+half the period of the rate it agreed to in the setup. The join totals are summed over
+every labelled file; the offset quantiles come from a bounded sample of all offsets.
+`files_labelled` and `files_failed` count the containers written with and without
+labels; `join_error` is the reason of the last failure. A file that could not be
+labelled is still exported and shipped: the capture is never held back by a label.

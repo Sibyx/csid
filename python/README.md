@@ -89,6 +89,15 @@ with Capture.open("capture.csiq.zst") as cap:
 | `WIDTH` describes the receiver | per-record bandwidth reported as a constant | `cap.session.radio.width` vs `rec.bandwidth_mhz` |
 | `SEQ` is a report counter | a real completeness signal discarded | `rec.seq` |
 | A `NODE_*` absence is not zero | a sparse series read as dense | `rec.node` |
+| An absent `SENSING` means "not a sensing frame" only when the session block's `sensing_labels` has no `error` and the file holds at least one label | an unlabelled container read as "no sensing traffic" | `rec.sensing`, `cap.session.raw["sensing_labels"]` |
+
+## Changes
+
+- **0.3.0** (csid 0.5.0): `SENSING` (TLV `0x30`) decoded into `rec.sensing`
+  (`SensingLabel`: kind, setup ID, instance ID, offset, the sender's send time), and
+  `decode_sensing`. A label version this reader does not know, or a value shorter than
+  24 bytes, is skipped and the record kept. `Capabilities.sensing`. The accelerator
+  passes the label through as a tuple; an accelerator built before it reads no label.
 
 ## Versions: the header number is not the capability set
 

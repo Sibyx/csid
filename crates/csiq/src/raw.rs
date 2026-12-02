@@ -35,7 +35,7 @@ mod off {
     pub const US: usize = 88; // u32, microsecond fw clock
     pub const RNF: usize = 92; // u32, rate_n_flags v2
                                // flq extension (present when hdr_len covers these offsets):
-    pub const MONO_US: usize = 200; // u64, CLOCK_MONOTONIC microseconds
+    pub const MONO_US: usize = 200; // u64, firmware-timer microseconds (not host CLOCK_MONOTONIC)
     pub const UNIX_TS_NS: usize = 208; // u64
     pub const CHANNEL: usize = 216; // u8 (driver writes one byte); 217..220 reserved
 }
@@ -141,12 +141,23 @@ pub fn decode_bw_antsel(rnf: u32) -> Option<BwAntsel> {
     })
 }
 
-/// The monotonic microsecond clock at header offset 200.
+/// The firmware microsecond timer at header offset 200.
 ///
 /// The fleet has no RTC, so nodes boot in the past and `chrony` steps them —
 /// and a step mid-capture shifts every `unix_ts_ns` with no symptom in the file.
-/// `ftm` wraps every 13.42 s and `us` every 71.6 min, so this is the only
-/// monotonic wall-time a record carries.
+/// `ftm` wraps every 13.42 s and `us` every 71.6 min, so within one interface
+/// lifetime this is the only monotonic wall-time a record carries.
+///
+/// # It is not host `CLOCK_MONOTONIC` (corrigendum 2026-12-02)
+///
+/// The driver never writes this offset; the firmware does. Its zero is the
+/// start of the radio's interface: the creation of the monitor interface, or
+/// the start of the access point's BSS, which an associated station shares
+/// (monad02/monad03, 2026-12-02: station and access point agreed to 9 ms; two
+/// monitor sessions on one interface had one zero; the host had booted six
+/// hours earlier). So the zero moves on a reboot, an `iwlwifi` reload or a new
+/// interface, and the value cannot be compared with a host monotonic stamp.
+/// The identification as the interface's TSF is a hypothesis.
 ///
 /// # Zero means "own transmission", not "unavailable"
 ///
@@ -168,8 +179,9 @@ pub fn decode_bw_antsel(rnf: u32) -> Option<BwAntsel> {
 /// biconditional as a finding, not as noise.
 ///
 /// Sanity of the clock itself, same file: strictly monotonic over its non-zero
-/// samples, spanning 60.007 s against the host clock's 60.008 s — 3 ppm — with
-/// an implied uptime of 110.9 h at the first sample.
+/// samples, spanning 60.007 s against the host clock's 60.008 s — 3 ppm. Its
+/// first sample implied 110.9 h, which was read as host uptime; a monitor
+/// interface that old fits it equally well.
 pub fn decode_mono_us(hdr: &[u8]) -> Option<u64> {
     if hdr.len() < off::MONO_US + 8 {
         return None;
@@ -272,6 +284,8 @@ pub fn parse_record_opts(
         // and the caller decides whether lossless provenance is worth it.
         vendor_hdr: keep_vendor_hdr.then(|| hdr.to_vec()),
         node: NodeState::default(),
+        // The driver knows nothing of sensing setups; a label is joined at export.
+        sensing: None,
         seq: hdr[off::SEQ],
         nrx,
         ntx,

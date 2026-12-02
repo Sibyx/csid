@@ -161,6 +161,23 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show, and optionally set, the regulatory state of the CAPTURE radio:
+    /// whether LAR is on, the country the firmware holds, and the channels on
+    /// which it may run an access point.
+    ///
+    /// The AX210 runs an access point only where its firmware permits
+    /// initiating radiation, and that depends on the country it holds. `--set`
+    /// tells it the country with the vendor command (the interface must be
+    /// up); the driver replays that country after a firmware restart, until
+    /// reboot. A country learned from a scan is not replayed.
+    Regdom {
+        /// The AX210 netdev.
+        #[arg(long, default_value = "wlp1s0")]
+        interface: String,
+        /// Two-letter country to send to the firmware before reading.
+        #[arg(long)]
+        set: Option<String>,
+    },
     /// Convert a session's raw capture to a self-describing `.csiq`.
     Export {
         /// Session directory (containing capture.raw + metadata.json).
@@ -606,6 +623,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
             commands::doctor(&global, interface)
         }
         Command::Survey { interface, json } => commands::survey_cmd(interface, *json),
+        Command::Regdom { interface, set } => {
+            let global = GlobalConfig::load(&cli.config)?;
+            commands::regdom_cmd(&global, interface, set.as_deref())
+        }
         Command::Export { session, out } => commands::export_cmd(session, out.clone()),
         Command::Stream { socket, limit } => commands::stream_cmd(socket, *limit),
         Command::Thermal { prometheus, write } => commands::thermal_cmd(*prometheus, write.clone()),

@@ -106,11 +106,28 @@ pub fn run_session(
     // The profile's radio block is then OVERWRITTEN with what was observed, so
     // every downstream reader — sidecar, sealer, summary, export — sees one
     // consistent tuning and the sidecar marks it `observed`.
-    let sta_link: Option<radio::ObservedLink> = if cfg.capture.mode == "sta" {
-        Some(observe_sta_link(cfg)?)
-    } else {
-        None
+    //
+    // A managed link (`[ap].manage`, `[sta].manage`) is brought up first, and
+    // the guard that owns it lives to the end of this function: whatever the
+    // session started for its link is stopped on every way out, error paths
+    // included.
+    let mut link_guard = match cfg.capture.mode.as_str() {
+        "ap" if cfg.ap.manage => crate::link::bring_up_ap(cfg, &global.driver)?,
+        "sta" if cfg.sta.manage => crate::link::bring_up_sta(cfg)?,
+        _ => crate::link::LinkGuard::empty(),
     };
+    let sta_link: Option<radio::ObservedLink> = match cfg.capture.mode.as_str() {
+        "sta" => Some(observe_sta_link(cfg)?),
+        "ap" => Some(crate::link::observe_ap(&cfg.ap)?),
+        _ => None,
+    };
+    if cfg.is_associated() {
+        if let Some(dbm) = cfg.link.tx_power_dbm {
+            link_guard.set_tx_power(cfg.link_interface(), dbm)?;
+        }
+        link_guard.configure_address(cfg.link_interface(), &cfg.link)?;
+        link_guard.start_traffic(&cfg.link)?;
+    }
     let observed_cfg: ExperimentConfig;
     let cfg: &ExperimentConfig = match &sta_link {
         Some(link) => {
@@ -158,7 +175,7 @@ pub fn run_session(
     // An associated capture creates no monitor interface and commands no
     // tune: the readback is taken off the managed interface as it stands.
     let achieved = match &sta_link {
-        Some(_) => radio::read_achieved(&cfg.radio.interface),
+        Some(_) => radio::read_achieved(cfg.link_interface()),
         None => {
             radio::ensure_monitor(&cfg.radio.interface, &cfg.radio.monitor)?;
             radio::tune(&cfg.radio.monitor, &tuning)?
@@ -168,6 +185,14 @@ pub fn run_session(
     let knobs = Knobs::for_interface(&cfg.radio.interface)?;
     knobs.set_interval(cfg.radio.interval_us)?;
     knobs.set_addresses(&cfg.radio.mac_filter)?;
+    // The collector filters are written on every session, defaults included:
+    // the driver keeps them between sessions, so "unset" must mean "open".
+    // The guard puts them back to open on every way out of this function.
+    let _filter_reset = crate::debugfs::FilterResetGuard::new(knobs.clone());
+    knobs.set_frame_types(crate::config::frame_type_mask(&cfg.radio.frame_types)?)?;
+    let (rate_mask, rate_value) =
+        crate::config::rate_filter(&cfg.radio.phy_filter, cfg.radio.width_filter)?;
+    knobs.set_rate_filter(rate_mask, rate_value)?;
     knobs.set_csi_enabled(true)?;
 
     // -- channel survey, at open -------------------------------------------
@@ -200,6 +225,26 @@ pub fn run_session(
         sta_link.as_ref(),
         survey_open,
     )?;
+    if cfg.is_associated() {
+        sidecar.link = Some(link_meta(cfg));
+        sidecar.write()?;
+    }
+
+    // 802.11bf-shaped sensing over the link. Started after the address is on
+    // the link interface (the socket binds to it) and stopped before the link
+    // guard drops, so the termination and the neighbour-table read still have
+    // a link to use.
+    let sensing_run = if cfg.sensing.enabled {
+        match crate::sensing::start(&cfg.sensing, &cfg.link, cfg.link_interface(), &dir) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                sidecar.close(Status::Failed, None);
+                return Err(e).context("starting [sensing]");
+            }
+        }
+    } else {
+        None
+    };
 
     // The volatile counterpart of the sidecar (IP-132): what the capture is
     // doing right now, readable while it runs. Built here so it inherits the
@@ -429,7 +474,13 @@ pub fn run_session(
                 every = %humantime_serde::re::humantime::format_duration(d),
                 "segment rotation enabled — sealed segments sync and prune during the run"
             );
-            Some(segment::spawn(sidecar.clone(), cfg.clone())?)
+            Some(segment::spawn(
+                sidecar.clone(),
+                cfg.clone(),
+                sensing_run
+                    .as_ref()
+                    .map(crate::sensing::SensingRun::labeler),
+            )?)
         }
         None => None,
     };
@@ -859,6 +910,16 @@ pub fn run_session(
     let _ = live.join();
 
     knobs.set_best_effort(crate::debugfs::knob::CSI_ENABLED, "0");
+    knobs.reset_filters_best_effort();
+    // The capture is over: stop the traffic stream and give the link back now,
+    // so the radio is free while the session seals and exports. The counters
+    // are read first; the guard owns them.
+    let link_traffic = link_guard.traffic_counts();
+    let sensing_labeler = sensing_run
+        .as_ref()
+        .map(crate::sensing::SensingRun::labeler);
+    let sensing_outcome = sensing_run.map(crate::sensing::SensingRun::stop);
+    drop(link_guard);
 
     // The time-transfer log has to be closed BEFORE the raw walk, because the
     // transmitters it saw are what scope that walk: `capture.raw` on a busy
@@ -923,6 +984,28 @@ pub fn run_session(
         ));
     }
 
+    if let Some((sent, errors, skipped)) = link_traffic {
+        summary.link_traffic = Some(crate::sidecar::LinkTrafficSummary {
+            sent,
+            errors,
+            skipped,
+        });
+    }
+
+    // Sensing labels. A segmented session labelled each segment as it sealed
+    // (`segment::seal_one`); an unsegmented one has one raw file, labelled
+    // here, before the summary, so the totals include it and the root
+    // container below carries the labels.
+    let mut close_labels: Option<export::Labels> = None;
+    if let (Some(labeler), Some(p)) = (&sensing_labeler, &raw_path) {
+        let (labels, meta) = labeler.label_for_export(p, cfg.radio.width.to_csiq(), None);
+        sidecar.sensing_labels = Some(meta);
+        close_labels = labels;
+    }
+    if let (Some(out), Some(labeler)) = (sensing_outcome, &sensing_labeler) {
+        summary.sensing = Some(crate::sensing::finish(out, labeler));
+    }
+
     if cfg.capture.mode == "inject" {
         let (sent, errors, skipped) = inject_counters.snapshot();
         summary.inject = Some(crate::sidecar::InjectSummary {
@@ -978,12 +1061,13 @@ pub fn run_session(
     if cfg.export.on_close {
         if let Some(p) = &raw_path {
             let session = serde_json::to_value(&sidecar).ok();
-            match export::raw_to_csiq_lossless(
+            match export::raw_to_csiq_labelled(
                 p,
                 &dir.join(export::CSIQ_NAME),
                 cfg.radio.width.to_csiq(),
                 session.as_ref(),
                 cfg.export.keep_vendor_hdr,
+                close_labels.as_ref(),
             ) {
                 Ok(n) => tracing::info!(records = n, "exported capture.csiq"),
                 Err(e) => tracing::error!(error = %e, "CSIQ export failed (raw capture is intact)"),
@@ -1006,6 +1090,35 @@ pub fn run_session(
         status,
         summary,
     })
+}
+
+/// The sidecar's record of an associated capture's link, read back off the
+/// radio after setup.
+fn link_meta(cfg: &ExperimentConfig) -> crate::sidecar::LinkMeta {
+    let iface = cfg.link_interface();
+    let regdom = radio::phy_index(&cfg.radio.interface)
+        .ok()
+        .and_then(crate::link::phy_regdom);
+    let ap = cfg.capture.mode == "ap";
+    let managed = if ap { cfg.ap.manage } else { cfg.sta.manage };
+    let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    crate::sidecar::LinkMeta {
+        role: cfg.capture.mode.clone(),
+        interface: iface.to_string(),
+        managed,
+        phy: (ap && managed).then(|| cfg.ap.phy.clone()),
+        regulatory: (ap && managed).then(|| cfg.ap.regulatory.clone()),
+        ftm_responder: (ap && managed).then_some(cfg.ap.ftm_responder),
+        self_managed: regdom.as_ref().map(|(m, _)| *m),
+        country: regdom.map(|(_, c)| c),
+        power_save: (!ap && managed).then_some(cfg.sta.power_save),
+        tx_power_dbm_set: cfg.link.tx_power_dbm,
+        tx_power_dbm: crate::link::read_tx_power_dbm(iface),
+        address: some(&cfg.link.address),
+        peer: some(&cfg.link.peer),
+        traffic_hz: cfg.link.traffic_hz,
+        payload_bytes: cfg.link.payload_bytes,
+    }
 }
 
 /// Read the association a STA-mode session will capture on, and refuse the
@@ -1394,6 +1507,8 @@ fn base_summary(counters: &Counters) -> SummaryMeta {
         live_dropped: dropped,
         tone_counts: Vec::new(),
         inject: None,
+        link_traffic: None,
+        sensing: None,
         ble: None,
         timesync: None,
         // Session level: the root's own census would restate what the segments

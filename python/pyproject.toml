@@ -1,6 +1,6 @@
 [project]
 name = "csiq"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reader and ergonomic layer for the CSIQ Interchange Format v1 (Wi-Fi Channel State Information)"
 readme = "README.md"
 requires-python = ">=3.10"

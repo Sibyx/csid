@@ -120,6 +120,10 @@ GRACE_MINUTES=$(( GRACE_DAYS * 1440 ))
 
 [[ -d "$SPOOL" ]] || { echo "csid-prune: spool $SPOOL missing" >&2; exit 0; }
 
+# The one definition of what may stay off the bucket, shared with csid-sync.
+# shellcheck source=csid-withhold.sh
+source "${BASH_SOURCE[0]%/*}/csid-withhold.sh"
+
 # rclone env-var backend: no rclone.conf on the fleet. Mirrors csid-sync so the
 # two agree by construction about which bucket "shipped" means.
 if [[ "$VERIFY" == "1" ]]; then
@@ -182,15 +186,22 @@ remote_for() {
 }
 
 verified_remote() {
-    local dir="$1" remote
+    local dir="$1" remote a
+    local -a accepted=()
     [[ "$VERIFY" == "1" ]] || return 0
     remote="$(remote_for "$dir")"
+    # A withheld file counts as confirmed ONLY when the bucket has accepted its
+    # rebuild (csid-withhold.sh). Waiting, rejected or unreachable: it must be in
+    # the bucket like any other file, so the check below keeps it on the card.
+    while IFS= read -r a; do
+        accepted+=("$a")
+    done < <(withhold_excludes_prune "$dir" "$remote" | withhold_exclude_args)
     # Bounded hard. rclone's defaults retry a dead endpoint for minutes, and this
     # runs on a timer beside a capture: a verification that hangs is a prune that
     # never completes, which on a filling disk is the failure we are fixing. One
     # attempt, short timeouts, and a non-zero exit means "keep the bytes".
     rclone check "$dir" "$remote" \
-        --one-way --size-only --exclude '.synced' \
+        --one-way --size-only --exclude '.synced' ${accepted[@]+"${accepted[@]}"} \
         --retries 1 --low-level-retries 1 --contimeout 5s --timeout 20s \
         >/dev/null 2>&1
 }

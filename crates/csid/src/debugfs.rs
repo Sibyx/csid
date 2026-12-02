@@ -158,6 +158,51 @@ impl Knobs {
     pub fn set_addresses(&self, macs: &[String]) -> Result<()> {
         self.set(knob::CSI_ADDRESSES, &macs.join(","))
     }
+
+    /// Frame-type bitmap of the firmware's CSI collector
+    /// (`CHEST_COLLECTOR_FILTER_CONFIG_CMD.frame_types`). All-ones collects
+    /// every frame type. See [`crate::config::frame_type_bit`] for the index.
+    pub fn set_frame_types(&self, mask: u64) -> Result<()> {
+        self.set(knob::CSI_FRAME_TYPES, &format!("0x{mask:x}"))
+    }
+
+    /// Rate filter of the firmware's CSI collector: a frame is collected when
+    /// `(rate_n_flags & mask) == value`. `(0, 0)` collects every rate.
+    pub fn set_rate_filter(&self, mask: u32, value: u32) -> Result<()> {
+        self.set(knob::CSI_RATE_N_FLAGS_MASK, &mask.to_string())?;
+        self.set(knob::CSI_RATE_N_FLAGS_VAL, &value.to_string())
+    }
+
+    /// Put the collector filters back to "everything" (teardown, best effort).
+    ///
+    /// The driver keeps these values for as long as the module is loaded, and
+    /// a `csid` older than 0.5.0 never writes them. A filter left behind would
+    /// silently thin every later session on the node.
+    pub fn reset_filters_best_effort(&self) {
+        self.set_best_effort(knob::CSI_FRAME_TYPES, "0xffffffffffffffff");
+        self.set_best_effort(knob::CSI_RATE_N_FLAGS_MASK, "0");
+        self.set_best_effort(knob::CSI_RATE_N_FLAGS_VAL, "0");
+    }
+}
+
+/// Resets the collector filters when it goes out of scope, on every exit.
+///
+/// The normal close resets them explicitly; this covers the error returns
+/// between the knob writes and the close. The fleet's csid 0.4.1 never
+/// writes these knobs, so a filter a failed 0.5.0 session left behind would
+/// thin every later 0.4.1 session until the module reloads.
+pub struct FilterResetGuard(Knobs);
+
+impl FilterResetGuard {
+    pub fn new(knobs: Knobs) -> Self {
+        FilterResetGuard(knobs)
+    }
+}
+
+impl Drop for FilterResetGuard {
+    fn drop(&mut self) {
+        self.0.reset_filters_best_effort();
+    }
 }
 
 #[cfg(test)]

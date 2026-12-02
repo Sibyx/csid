@@ -54,10 +54,10 @@ pub trait CsiSource: Send {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::open;
+pub use linux::{open, set_country};
 
 #[cfg(not(target_os = "linux"))]
-pub use portable::open;
+pub use portable::{open, set_country};
 
 /// Non-Linux builds keep the whole daemon compiling (config, sinks, export,
 /// CLI are all portable) but cannot capture — netlink is Linux-only.
@@ -72,6 +72,11 @@ mod portable {
             "CSI capture requires Linux (nl80211 vendor events over netlink); \
              this build is for development only"
         )
+    }
+
+    /// Always fails: the vendor command requires Linux.
+    pub fn set_country(_driver: &DriverConfig, _iface: &str, _alpha2: &str) -> Result<()> {
+        anyhow::bail!("setting the firmware country requires Linux (nl80211 vendor command)")
     }
 }
 
@@ -97,11 +102,20 @@ mod linux {
     // -- nl80211 (values computed from the target's uapi/linux/nl80211.h) -----
     const NL80211_CMD_VENDOR: u8 = 103;
     const NL80211_ATTR_WIPHY: u16 = 1;
+    const NL80211_ATTR_IFINDEX: u16 = 3;
     const NL80211_ATTR_VENDOR_ID: u16 = 195;
     const NL80211_ATTR_VENDOR_SUBCMD: u16 = 196;
     const NL80211_ATTR_VENDOR_DATA: u16 = 197;
 
     const NLA_TYPE_MASK: u16 = 0x3fff;
+    const NLA_F_NESTED: u16 = 0x8000;
+
+    // -- iwlmvm vendor ABI (`iwl-vendor-cmd.h` of the iax tree) ---------------
+    /// "set a new mcc regulatory information". The driver refuses it with
+    /// `EOPNOTSUPP` unless LAR is enabled (`lar_disable=0`, iax patch 0024).
+    const IWL_MVM_VENDOR_CMD_SET_COUNTRY: u32 = 0x08;
+    const IWL_MVM_VENDOR_ATTR_COUNTRY: u16 = 0x07;
+
     const NLMSG_HDR_LEN: usize = 16;
     const GENL_HDR_LEN: usize = 4;
 
@@ -178,8 +192,8 @@ mod linux {
     }
 
     impl NetlinkSource {
-        /// Open the socket, resolve `nl80211`, and register for CSI events.
-        pub fn new(driver: &DriverConfig, wiphy: u32) -> Result<Self> {
+        /// Open the socket and resolve `nl80211`. Registers nothing.
+        fn connect(driver: &DriverConfig) -> Result<Self> {
             let fd = unsafe {
                 libc::socket(
                     libc::AF_NETLINK,
@@ -246,6 +260,12 @@ mod linux {
             };
 
             src.family_id = src.resolve_family("nl80211")?;
+            Ok(src)
+        }
+
+        /// Open the socket, resolve `nl80211`, and register for CSI events.
+        pub fn new(driver: &DriverConfig, wiphy: u32) -> Result<Self> {
+            let mut src = Self::connect(driver)?;
             src.register_csi(wiphy)?;
 
             tracing::info!(
@@ -312,6 +332,49 @@ mod linux {
                      vendor_oui/csi_event_subcmd against the loaded driver"
                 )
             })
+        }
+
+        /// Send `IWL_MVM_VENDOR_CMD_SET_COUNTRY` and wait for the kernel's ACK.
+        ///
+        /// The payload is one attribute, `IWL_MVM_VENDOR_ATTR_COUNTRY`, inside
+        /// `NL80211_ATTR_VENDOR_DATA`. Kernel 6.8 validates that outer attribute
+        /// as a nest (`expected nested data` otherwise), so it carries
+        /// `NLA_F_NESTED`. `iw vendor send` does not set the flag, which is why
+        /// this call lives here.
+        ///
+        /// Addressed by interface index: the driver declares the command
+        /// `WIPHY_VENDOR_CMD_NEED_NETDEV | NEED_RUNNING`, so a wiphy index alone
+        /// is refused with `EINVAL`, and the interface must be up.
+        fn set_country(&mut self, ifindex: u32, alpha2: &str) -> Result<()> {
+            let mut nested = Vec::new();
+            push_attr(&mut nested, IWL_MVM_VENDOR_ATTR_COUNTRY, alpha2.as_bytes());
+
+            let mut payload = Vec::new();
+            push_u32(&mut payload, NL80211_ATTR_IFINDEX, ifindex);
+            push_u32(&mut payload, NL80211_ATTR_VENDOR_ID, self.driver.vendor_oui);
+            push_u32(
+                &mut payload,
+                NL80211_ATTR_VENDOR_SUBCMD,
+                IWL_MVM_VENDOR_CMD_SET_COUNTRY,
+            );
+            push_attr(
+                &mut payload,
+                NL80211_ATTR_VENDOR_DATA | NLA_F_NESTED,
+                &nested,
+            );
+
+            let msg = build_message(
+                self.family_id,
+                NLM_F_REQUEST | NLM_F_ACK,
+                3,
+                NL80211_CMD_VENDOR,
+                &payload,
+            );
+            self.send(&msg)?;
+            let n = self
+                .recv_raw()?
+                .ok_or_else(|| anyhow::anyhow!("timed out awaiting the set-country ACK"))?;
+            expect_ack(&self.buf[..n])
         }
 
         fn send(&self, data: &[u8]) -> Result<()> {
@@ -494,5 +557,31 @@ mod linux {
     /// Open the platform CSI source for a given wiphy index.
     pub fn open(driver: &DriverConfig, wiphy: u32) -> Result<Box<dyn CsiSource>> {
         Ok(Box::new(NetlinkSource::new(driver, wiphy)?))
+    }
+
+    /// Tell the AX210 firmware which country it is in (two-letter code).
+    ///
+    /// The firmware answers with the channel flags for that country, which the
+    /// driver installs as the self-managed regulatory domain of the wiphy.
+    ///
+    /// Measured on monad02, 2026-12-02: a country set this way survived a
+    /// down/up of the last interface (a firmware restart), because the driver
+    /// replays the last country with its stored source
+    /// (`iwl_mvm_init_fw_regd`, source `MCC_API`). A country the firmware
+    /// learned from a scan did not survive the same cycle (source `WIFI`). A
+    /// reboot clears both.
+    pub fn set_country(driver: &DriverConfig, iface: &str, alpha2: &str) -> Result<()> {
+        let ifindex: u32 = std::fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+            .map_err(|e| anyhow::anyhow!("reading the interface index of {iface}: {e}"))?
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("the interface index of {iface} is not a number: {e}"))?;
+        let mut src = NetlinkSource::connect(driver)?;
+        src.set_country(ifindex, alpha2).map_err(|e| {
+            anyhow::anyhow!(
+                "the driver refused country {alpha2:?} on {iface} ({e}) — the interface must \
+                 be up and LAR enabled (`options iwlwifi lar_disable=0`, iax patch 0024)"
+            )
+        })
     }
 }

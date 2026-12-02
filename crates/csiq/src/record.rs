@@ -277,6 +277,45 @@ impl NodeState {
     }
 }
 
+/// The 802.11bf-shaped sensing label of one record (`SENSING`, TLV `0x30`).
+///
+/// Present only on a record that the capture tool joined to one sensing
+/// datagram of a measurement setup: the frame is that datagram's sounding (or
+/// its setup/termination message), sent by the peer whose address is
+/// `src_mac`. A record without it is not a sensing measurement, or was written
+/// by a tool that does not label. The session block's `sensing_labels` group
+/// says which of the two (see the CSIQ spec, `SENSING`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensingLabel {
+    /// Message kind: 1 setup request, 2 setup response, 3 SI2SR sounding,
+    /// 4 SR2SI sounding, 5 termination. Other values are kept verbatim.
+    pub kind: u8,
+    /// Measurement setup ID, chosen by the initiator.
+    pub setup_id: u16,
+    /// Measurement instance ID; 0 for setup and termination messages.
+    pub instance_id: u64,
+    /// Record delivery minus datagram receive, host time, microseconds.
+    pub offset_us: i32,
+    /// The sender's wall clock when it sent the datagram, ns since the epoch.
+    /// The sender's clock, not this node's: 0 when unknown.
+    pub peer_tx_unix_ns: u64,
+}
+
+impl SensingLabel {
+    /// The name of [`SensingLabel::kind`], or `None` for a code this build
+    /// does not know.
+    pub fn kind_name(&self) -> Option<&'static str> {
+        Some(match self.kind {
+            1 => "setup_request",
+            2 => "setup_response",
+            3 => "si2sr",
+            4 => "sr2si",
+            5 => "termination",
+            _ => return None,
+        })
+    }
+}
+
 /// A single CSI record: the triple-clock provenance, PHY labels, per-chain
 /// RSSI, geometry, source, and the raw CSI matrix.
 ///
@@ -303,7 +342,9 @@ pub struct CsiRecord {
     /// record whose `rnf` was unavailable. Absent is not 20 MHz.
     #[serde(default)]
     pub bw_antsel: Option<BwAntsel>,
-    /// `CLOCK_MONOTONIC` microseconds, the clock an NTP step cannot distort.
+    /// Firmware-timer microseconds (driver-header offset 200), zero at the
+    /// interface or access-point start; not host `CLOCK_MONOTONIC`. Within one
+    /// interface lifetime it is the clock an NTP step cannot distort.
     ///
     /// **`None` means this record is the node's own transmission looped back**,
     /// not that the clock was unavailable. Measured as an exact biconditional
@@ -320,6 +361,9 @@ pub struct CsiRecord {
     /// Node and host state, when the sampler attached a tick to this record.
     #[serde(default, skip_serializing_if = "NodeState::is_empty")]
     pub node: NodeState,
+    /// The sensing label (TLV `0x30`), when the record is a sensing frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensing: Option<SensingLabel>,
     /// 802.11 sequence byte (NOT a reliable completeness counter — see spec).
     pub seq: u8,
     /// Number of RX chains.

@@ -155,6 +155,9 @@ class Capabilities:
     rssi: bool = False
     phy: bool = False
     src_mac: bool = False
+    #: A ``SENSING`` (0x30) label on a probed record. Whether its ABSENCE means
+    #: "not a sensing frame" is the session block's ``sensing_labels`` group, not this.
+    sensing: bool = False
     probed: int = 0
 
     @property
@@ -169,6 +172,7 @@ class Capabilities:
             ("rssi", "RSSI (0x0C)"),
             ("phy", "PHY (0x05)"),
             ("src_mac", "SRC_MAC (0x09)"),
+            ("sensing", "SENSING (0x30)"),
         )
         return tuple(label for attr, label in mapping if getattr(self, attr))
 
@@ -299,7 +303,7 @@ class Capture:
         if self._caps is None:
             found = {k: False for k in
                      ("mono_us", "bw_antsel", "vendor_hdr", "node_state", "nic_temp",
-                      "rssi", "phy", "src_mac")}
+                      "rssi", "phy", "src_mac", "sensing")}
             seen = 0
             for rec in self.records():
                 seen += 1
@@ -311,6 +315,7 @@ class Capture:
                 found["rssi"] |= bool(rec.rssi)
                 found["phy"] |= rec.phy is not None
                 found["src_mac"] |= rec.src_mac != b"\x00" * 6
+                found["sensing"] |= rec.sensing is not None
                 if seen >= probe or all(found.values()):
                     break
             self._caps = Capabilities(probed=seen, **found)

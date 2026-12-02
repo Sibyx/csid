@@ -70,9 +70,16 @@ cat > "$STUB/rclone" <<'STUBEOF'
 # Log `<verb> <basename of source> <destination>`, skipping flags and the value
 # that follows `--exclude`, so flag order cannot move the paths.
 verb="${1:-}"; shift || true
+# `lsf` answers with the verdict markers the test put in LSF_OUT (csid-withhold.sh).
+if [[ "$verb" == "lsf" ]]; then
+    printf 'lsf\n' >> "$RCLONE_LOG"
+    [[ "${LSF_FAILS:-0}" == "1" ]] && exit 1
+    [[ -n "${LSF_OUT:-}" ]] && printf '%s\n' $LSF_OUT
+    exit 0
+fi
 pos=(); skip=0
 for a in "$@"; do
-    if [[ $skip -eq 1 ]]; then skip=0; continue; fi
+    if [[ $skip -eq 1 ]]; then skip=0; [[ "$a" != ".synced" ]] && echo "exclude $verb $a" >> "$RCLONE_LOG"; continue; fi
     if [[ "$a" == --exclude ]]; then skip=1; continue; fi
     if [[ "$a" == --bwlimit ]]; then skip=1; echo "bwlimit-flag" >> "$RCLONE_LOG"; continue; fi
     [[ "$a" == -* ]] && continue
@@ -112,6 +119,8 @@ run_sync() {
         CSID_SYNC_BWLIMIT="${BWLIMIT:-}" CSID_SYNC_BWLIMIT_PERCENT="${BWLIMIT_PERCENT:-100}" \
         CHECK_FAILS="${CHECK_FAILS:-0}" \
         COPY_FAILS="${COPY_FAILS:-0}" KILL_ON_COPY="${KILL_ON_COPY:-0}" \
+        CSID_WITHHOLD="${WITHHOLD:-0}" CSID_WITHHOLD_WAIT_HOURS="${WAIT_HOURS:-3}" \
+        LSF_OUT="${LSF_OUT:-}" LSF_FAILS="${LSF_FAILS:-0}" \
         bash "$SYNC" >"${OUT:-/dev/null}" 2>&1
 }
 
@@ -263,6 +272,83 @@ BWLIMIT=fast run_sync "$S" "$TMP/bw2.log"; rc1=$?
 BWLIMIT=1M BWLIMIT_PERCENT=101 run_sync "$S" "$TMP/bw3.log"; rc2=$?
 set -e
 if [[ $rc1 -eq 2 && $rc2 -eq 2 ]]; then pass "malformed limit or share exits 2"; else fail "malformed limit/share should exit 2 (got $rc1, $rc2)"; fi
+
+echo "test 14: withheld files (csid-withhold.sh)"
+# A closed segment with a container beside its raw stream and a time log.
+make_withheld() {
+    local d="$1"
+    make_dir "$d" complete 10
+    printf 'container' > "$d/capture.csiq.zst"
+    for i in $(seq 1 200); do printf '{"t": %d}\n' "$i"; done > "$d/time_transfer.jsonl"
+}
+excluded() { grep -q "^exclude $1 /$2$" "$3"; }
+
+S="$TMP/w1"; mkdir -p "$S"; make_withheld "$S/w_20261014-020145-seg0001"
+D="$S/w_20261014-020145-seg0001"
+WITHHOLD=1 OUT="$TMP/w1.out" run_sync "$S" "$TMP/w1.log"
+want="$(sha256sum "$D/capture.raw" | cut -d' ' -f1)  $(wc -c < "$D/capture.raw" | tr -d ' ')"
+if [[ "$(cat "$D/capture.raw.sha256" 2>/dev/null)" == "$want" ]]; then pass "raw claim names its sha256 and length"; else fail "raw claim missing or wrong"; fi
+if zstd -q -dc "$D/time_transfer.jsonl.zst" 2>/dev/null | cmp -s - "$D/time_transfer.jsonl" && [[ -f "$D/time_transfer.jsonl.sha256" ]]; then
+    pass "time log compressed, round trip exact, claimed"
+else
+    fail "time log not compressed or not claimed"
+fi
+if excluded copy capture.raw "$TMP/w1.log" && excluded copy time_transfer.jsonl "$TMP/w1.log"; then
+    pass "a waiting withheld file is not uploaded"
+else
+    fail "withheld files were uploaded"
+fi
+if copied w_20261014-020145-seg0001 "$TMP/w1.log" && [[ -f "$D/.synced" ]]; then pass "the rest of the directory ships and is marked"; else fail "directory not shipped"; fi
+
+# Next pass, still waiting: the bucket check leaves the withheld files out, so no re-ship.
+WITHHOLD=1 run_sync "$S" "$TMP/w2.log"
+if excluded check capture.raw "$TMP/w2.log" && ! grep -q '^copy ' "$TMP/w2.log"; then pass "waiting: checked without the withheld file, no re-ship"; else fail "waiting file triggered a re-ship"; fi
+
+# Rejected: the withheld file must reach the bucket.
+WITHHOLD=1 LSF_OUT="capture.raw.rejected" CHECK_FAILS=1 run_sync "$S" "$TMP/w3.log"
+if grep -q '^copy w_20261014-020145-seg0001 ' "$TMP/w3.log" && ! excluded copy capture.raw "$TMP/w3.log"; then
+    pass "rejected: the raw stream is uploaded"
+else
+    fail "rejected raw stream was not uploaded"
+fi
+if excluded copy time_transfer.jsonl "$TMP/w3.log"; then pass "rejected raw does not release the waiting time log"; else fail "time log released by another file's verdict"; fi
+
+# Past its wait with no verdict: uploaded as before.
+touch_ago "$D/capture.raw.sha256" 400
+touch_ago "$D/time_transfer.jsonl.sha256" 400
+WITHHOLD=1 WAIT_HOURS=3 CHECK_FAILS=1 run_sync "$S" "$TMP/w4.log"
+if grep -q '^copy w_20261014-020145-seg0001 ' "$TMP/w4.log" && ! grep -q '^exclude copy ' "$TMP/w4.log"; then
+    pass "past the wait: everything is uploaded"
+else
+    fail "a file past its wait was still withheld"
+fi
+
+# An unreachable bucket inside the wait: still waiting, nothing forced up.
+S="$TMP/w5"; mkdir -p "$S"; make_withheld "$S/w_20261015-020145-seg0001"
+WITHHOLD=1 LSF_FAILS=1 run_sync "$S" "$TMP/w5.log"
+if excluded copy capture.raw "$TMP/w5.log"; then pass "unreachable bucket inside the wait: still withheld"; else fail "unreachable bucket changed the verdict"; fi
+
+# A raw stream with no container beside it is never withheld.
+S="$TMP/w6"; mkdir -p "$S"; make_dir "$S/nocont_20261014-020145" complete 10
+WITHHOLD=1 run_sync "$S" "$TMP/w6.log"
+if [[ ! -f "$S/nocont_20261014-020145/capture.raw.sha256" ]] && ! excluded copy capture.raw "$TMP/w6.log"; then
+    pass "no container: raw is not withheld"
+else
+    fail "raw withheld without a container to rebuild it"
+fi
+
+# Off by default: nothing claimed, nothing excluded, no extra bucket call.
+S="$TMP/w7"; mkdir -p "$S"; make_withheld "$S/w_20261016-020145-seg0001"
+run_sync "$S" "$TMP/w7.log"
+if [[ ! -f "$S/w_20261016-020145-seg0001/capture.raw.sha256" ]] && ! grep -q '^exclude \|^lsf' "$TMP/w7.log"; then
+    pass "disabled: behaviour unchanged"
+else
+    fail "disabled withhold still claimed or excluded"
+fi
+set +e
+WITHHOLD=1 WAIT_HOURS=x run_sync "$S" "$TMP/w8.log"; rc=$?
+set -e
+if [[ $rc -eq 2 ]]; then pass "bad CSID_WITHHOLD_WAIT_HOURS exits 2"; else fail "bad wait should exit 2 (got $rc)"; fi
 
 echo
 if [[ $fails -eq 0 ]]; then

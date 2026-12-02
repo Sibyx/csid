@@ -1375,6 +1375,7 @@ mod tests {
                 bw_antsel: None,
                 mono_us: None,
                 vendor_hdr: None,
+                sensing: None,
                 node: Default::default(),
                 seq: 0,
                 nrx: nchain_rx,

@@ -33,6 +33,7 @@ T_CSI_MATRIX = 0x10
 T_BW_ANTSEL = 0x11
 T_MONO_US = 0x12
 T_VENDOR_HDR = 0x14
+T_SENSING = 0x30
 T_NODE_TEMP_MC = 0x40
 T_NODE_NIC_TEMP_C = 0x44
 
@@ -63,6 +64,7 @@ def record(
     unix_ts_ns: int | None = None,
     us: int | None = None,
     channel: int | None = None,
+    sensing: bytes | None = None,
     omit: Iterable[str] = (),
 ) -> bytes:
     """One framed record. ``omit`` drops a required field, to test refusal."""
@@ -106,6 +108,8 @@ def record(
         body += tlv(T_NODE_NIC_TEMP_C, struct.pack("<i", nic_temp_c))
     if vendor_hdr is not None:
         body += tlv(T_VENDOR_HDR, vendor_hdr)
+    if sensing is not None:
+        body += tlv(T_SENSING, sensing)
 
     if iq is None:
         iq = list(range(2 * ntone * nrx * ntx))

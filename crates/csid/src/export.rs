@@ -60,7 +60,7 @@ pub fn raw_to_csiq_with_session(
     width: csiq::Width,
     session: Option<&Value>,
 ) -> Result<u64> {
-    convert(raw, out, width, session, false)
+    convert(raw, out, width, session, false, None)
 }
 
 /// [`raw_to_csiq_with_session`], keeping the driver header on every record.
@@ -75,7 +75,25 @@ pub fn raw_to_csiq_lossless(
     session: Option<&Value>,
     keep_vendor_hdr: bool,
 ) -> Result<u64> {
-    convert(raw, out, width, session, keep_vendor_hdr)
+    convert(raw, out, width, session, keep_vendor_hdr, None)
+}
+
+/// Sensing labels for one `capture.raw`, keyed by the record's 0-based index
+/// in that file (every readable record counts, in file order).
+pub type Labels = std::collections::HashMap<u64, csiq::SensingLabel>;
+
+/// [`raw_to_csiq_lossless`], writing `SENSING` (TLV `0x30`) on the records
+/// that `labels` names. Every other byte of every record is what the unlabelled
+/// export writes: the label is added, nothing is replaced.
+pub fn raw_to_csiq_labelled(
+    raw: &Path,
+    out: &Path,
+    width: csiq::Width,
+    session: Option<&Value>,
+    keep_vendor_hdr: bool,
+    labels: Option<&Labels>,
+) -> Result<u64> {
+    convert(raw, out, width, session, keep_vendor_hdr, labels)
 }
 
 /// Open an exported container for reading, compressed or not.
@@ -123,8 +141,61 @@ pub fn export_session(dir: &Path, out: Option<PathBuf>) -> Result<(PathBuf, u64)
         .unwrap_or(csiq::Width::Unknown(0));
 
     let out = out.unwrap_or_else(|| dir.join(CSIQ_NAME));
-    let n = convert(&raw, &out, width, session.as_ref(), true)?;
+    // A re-export must not lose what the capture wrote: when the sidecar says
+    // this directory's container was labelled, the labels come back from the
+    // session's label file (beside the raw, or in the session root beside a
+    // segment). If that file is gone, the container is written without them
+    // and says so.
+    let mut session = session;
+    let labels = relabel_from_csv(dir, &raw, width, session.as_mut());
+    let n = convert(&raw, &out, width, session.as_ref(), true, labels.as_ref())?;
     Ok((out, n))
+}
+
+/// Labels for [`export_session`] from `sensing-labels.csv`, when the sidecar
+/// has a `sensing_labels` group. Rewrites the group's `error` when the file
+/// cannot supply them, so the re-exported container never claims labels it
+/// does not carry.
+fn relabel_from_csv(
+    dir: &Path,
+    raw: &Path,
+    width: csiq::Width,
+    session: Option<&mut Value>,
+) -> Option<Labels> {
+    let session = session?;
+    let group = session.get("sensing_labels")?.clone();
+    let segment = group
+        .get("segment")
+        .and_then(Value::as_u64)
+        .map(|s| s as u32);
+    // A segment directory is `<session>-segNNNN`; its label file is in the
+    // session root beside it.
+    let name = dir.file_name()?.to_string_lossy().to_string();
+    let root = match name.rsplit_once("-seg") {
+        Some((base, idx)) if idx.chars().all(|c| c.is_ascii_digit()) => dir.with_file_name(base),
+        _ => dir.to_path_buf(),
+    };
+    let csv = root.join(crate::sensing::LABELS_NAME);
+    let result = if csv.is_file() {
+        crate::sensing::labels_from_csv(raw, width, &csv, segment)
+    } else {
+        Err(anyhow::anyhow!("{} is not on this disk", csv.display()))
+    };
+    match result {
+        Ok(l) if !l.is_empty() => Some(l),
+        Ok(_) | Err(_) => {
+            let why = match result {
+                Err(e) => format!("re-export: labels not recovered ({e:#})"),
+                Ok(_) => "re-export: the label file holds no row for this container".into(),
+            };
+            tracing::warn!(dir = %dir.display(), "{why}");
+            if let Some(g) = session.get_mut("sensing_labels") {
+                g["error"] = Value::String(why);
+                g["join"] = Value::Null;
+            }
+            None
+        }
+    }
 }
 
 fn convert(
@@ -133,6 +204,7 @@ fn convert(
     width: csiq::Width,
     session: Option<&Value>,
     keep_vendor_hdr: bool,
+    labels: Option<&Labels>,
 ) -> Result<u64> {
     let input = File::open(raw).with_context(|| format!("opening {}", raw.display()))?;
     let output = File::create(out).with_context(|| format!("creating {}", out.display()))?;
@@ -143,7 +215,7 @@ fn convert(
         let enc = zstd::Encoder::new(BufWriter::new(output), ZSTD_LEVEL)
             .with_context(|| format!("starting zstd for {}", out.display()))?;
         let writer = csiq::Writer::new(enc, session).context("writing CSIQ header")?;
-        let (n, enc) = drain(&mut reader, writer)?;
+        let (n, enc) = drain(&mut reader, writer, labels)?;
         // `finish` writes zstd's frame epilogue. Without it the file decodes as
         // a truncated frame, which every reader reports as corruption rather
         // than as a missing flush.
@@ -154,7 +226,7 @@ fn convert(
 
     let writer =
         csiq::Writer::new(BufWriter::new(output), session).context("writing CSIQ header")?;
-    let (n, buffered) = drain(&mut reader, writer)?;
+    let (n, buffered) = drain(&mut reader, writer, labels)?;
     make_durable(buffered, out)?;
     Ok(n)
 }
@@ -204,12 +276,18 @@ fn make_durable(buffered: BufWriter<File>, out: &Path) -> Result<()> {
 fn drain<R: std::io::Read, W: std::io::Write>(
     reader: &mut csiq::raw::RawReader<R>,
     mut writer: csiq::Writer<W>,
+    labels: Option<&Labels>,
 ) -> Result<(u64, W)> {
     let mut n = 0u64;
     let mut skipped = 0u64;
     loop {
         match reader.next_record() {
-            Ok(Some(rec)) => {
+            Ok(Some(mut rec)) => {
+                // `n` is this record's index in the raw file: the key the
+                // sensing join used (`sensing::Labeler::label_raw`).
+                if let Some(label) = labels.and_then(|m| m.get(&n)) {
+                    rec.sensing = Some(*label);
+                }
                 writer.write_record(&rec)?;
                 n += 1;
             }

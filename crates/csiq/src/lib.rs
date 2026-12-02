@@ -33,7 +33,7 @@ pub mod tlv;
 
 pub use container::{Reader, Writer};
 pub use error::{CsiqError, Result};
-pub use record::{CsiRecord, Modulation, PhyLabel, Width, RSSI_NO_MEASUREMENT};
+pub use record::{CsiRecord, Modulation, PhyLabel, SensingLabel, Width, RSSI_NO_MEASUREMENT};
 
 /// File magic at the start of every `.csiq` container.
 pub const MAGIC: [u8; 4] = *b"CSIQ";
@@ -104,6 +104,7 @@ mod tests {
             bw_antsel: crate::raw::decode_bw_antsel(0x0442),
             mono_us: None,
             vendor_hdr: None,
+            sensing: None,
             node: Default::default(),
             seq: 7,
             nrx,
@@ -115,6 +116,65 @@ mod tests {
             width: Width::W80,
             iq,
         }
+    }
+
+    // ── SENSING (0x30): the 802.11bf-shaped label ───────────────────────────
+
+    fn label() -> crate::record::SensingLabel {
+        crate::record::SensingLabel {
+            kind: 3,
+            setup_id: 5324,
+            instance_id: 9_724,
+            offset_us: -67,
+            peer_tx_unix_ns: 1_796_234_855_500_000_000,
+        }
+    }
+
+    #[test]
+    fn a_sensing_label_round_trips_and_an_unlabelled_record_stays_unlabelled() {
+        let mut r = sample_record(242, 2, 1);
+        r.sensing = Some(label());
+        let back = tlv::decode_payload(&tlv::encode_payload(&r)).unwrap();
+        assert_eq!(back.sensing, Some(label()));
+        assert_eq!(back.sensing.unwrap().kind_name(), Some("si2sr"));
+        assert_eq!(back, r);
+
+        let plain = sample_record(242, 2, 1);
+        let back = tlv::decode_payload(&tlv::encode_payload(&plain)).unwrap();
+        assert_eq!(back.sensing, None);
+        assert_eq!(
+            tlv::encode_payload(&r).len() - tlv::encode_payload(&plain).len(),
+            5 + tlv::SENSING_LEN,
+            "a label costs one TLV header and 24 bytes; an unlabelled record writes none"
+        );
+    }
+
+    /// A later label version, or a short value, must not cost the record: the
+    /// label is skipped like an unknown type and every other field survives.
+    #[test]
+    fn an_unknown_label_version_is_skipped_not_fatal() {
+        let r = sample_record(52, 1, 1);
+        let mut payload = tlv::encode_payload(&r);
+        let mut v2 = tlv::encode_sensing(&label());
+        v2[0] = 2;
+        payload.push(tlv::T_SENSING);
+        payload.extend_from_slice(&(v2.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&v2);
+        payload.push(tlv::T_SENSING);
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(&[1, 3, 0]);
+        let back = tlv::decode_payload(&payload).unwrap();
+        assert_eq!(back.sensing, None);
+        assert_eq!(back.iq, r.iq);
+        assert_eq!(back.ntone, 52);
+    }
+
+    /// A version 1 writer may append fields after the 24 bytes.
+    #[test]
+    fn a_longer_version_one_label_reads_its_first_24_bytes() {
+        let mut v = tlv::encode_sensing(&label()).to_vec();
+        v.extend_from_slice(&[0xAA; 8]);
+        assert_eq!(tlv::decode_sensing(&v), Some(label()));
     }
 
     // ── IP-139 Phase 2: per-record PHY truth ────────────────────────────────
