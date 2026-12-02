@@ -204,7 +204,7 @@ v2_key() {
 command -v jq >/dev/null || { echo "csid-sync: jq not installed (needed for the v2 key)" >&2; exit 1; }
 
 # The one definition of what may stay off the bucket, shared with csid-prune.
-# shellcheck source=csid-withhold.sh
+# shellcheck source-path=SCRIPTDIR source=csid-withhold.sh
 source "${BASH_SOURCE[0]%/*}/csid-withhold.sh"
 
 # The `.synced` marker. Two lines, both greppable, because this file plus

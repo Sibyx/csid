@@ -116,7 +116,8 @@ fn u16_at(b: &[u8], o: usize) -> Option<u16> {
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    b.get(o..o + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 /// Read the PHY fields of a radiotap-prefixed frame. `None` when the header is not radiotap.
@@ -163,7 +164,11 @@ pub fn parse(frame: &[u8]) -> Option<Phy> {
                 let (known, flags, mcs) = (f[0], f[1], f[2]);
                 let bw40 = known & 0x01 != 0 && flags & 0x03 == 1;
                 let sgi = known & 0x04 != 0 && flags & 0x04 != 0;
-                phy.ht = Some(Ht { mcs, bw_mhz: if bw40 { 40 } else { 20 }, short_gi: sgi });
+                phy.ht = Some(Ht {
+                    mcs,
+                    bw_mhz: if bw40 { 40 } else { 20 },
+                    short_gi: sgi,
+                });
             }
             20 => phy.ampdu_ref = Some(u32::from_le_bytes([f[0], f[1], f[2], f[3]])),
             21 => {
@@ -186,7 +191,9 @@ pub fn parse(frame: &[u8]) -> Option<Phy> {
                 });
             }
             23 => {
-                let d: Vec<u16> = (0..6).map(|i| u16::from_le_bytes([f[2 * i], f[2 * i + 1]])).collect();
+                let d: Vec<u16> = (0..6)
+                    .map(|i| u16::from_le_bytes([f[2 * i], f[2 * i + 1]]))
+                    .collect();
                 let format = (d[0] & 0x03) as u8;
                 let mcs = ((d[2] >> 8) & 0x0f) as u8;
                 let ru = d[4] & 0x0f;
@@ -233,7 +240,10 @@ pub fn parse(frame: &[u8]) -> Option<Phy> {
     // Per-antenna words: only while each word announces the radiotap namespace for the next.
     let mut prev = present;
     for k in 1..words {
-        if prev & (1 << TLV_BIT) != 0 || prev & (1 << VENDOR_NS_BIT) != 0 || prev & (1 << RADIOTAP_NS_BIT) == 0 {
+        if prev & (1 << TLV_BIT) != 0
+            || prev & (1 << VENDOR_NS_BIT) != 0
+            || prev & (1 << RADIOTAP_NS_BIT) == 0
+        {
             break;
         }
         let w = u32_at(frame, 4 + 4 * k)?;
@@ -243,11 +253,14 @@ pub fn parse(frame: &[u8]) -> Option<Phy> {
                 continue;
             }
             off = (off + align - 1) & !(align - 1);
-            let Some(f) = hdr.get(off..off + size) else { break };
+            let Some(f) = hdr.get(off..off + size) else {
+                break;
+            };
             match bit {
                 5 => signal = Some(f[0] as i8),
                 11 => {
-                    if let (Some(s), Some(slot)) = (signal, phy.antenna_dbm.get_mut(f[0] as usize)) {
+                    if let (Some(s), Some(slot)) = (signal, phy.antenna_dbm.get_mut(f[0] as usize))
+                    {
                         *slot = Some(s);
                     }
                 }
@@ -349,7 +362,11 @@ pub fn duration_us(phy: &Phy, first_of_aggregate: bool) -> Option<f64> {
     let len = phy.psdu_len as f64;
     if let (None, None, None, Some(r)) = (phy.he, phy.vht, phy.ht, phy.rate_500k) {
         if matches!(r, 2 | 4 | 11 | 22) {
-            let preamble = if phy.short_preamble && r != 2 { 96.0 } else { 192.0 };
+            let preamble = if phy.short_preamble && r != 2 {
+                96.0
+            } else {
+                192.0
+            };
             return Some(preamble + 8.0 * len / (r as f64 / 2.0));
         }
     }
@@ -527,11 +544,16 @@ fn r3(v: Option<f64>) -> Option<f64> {
 }
 
 /// One `airtime.jsonl` line: the airtime, and per source and antenna the frame RSSI.
-pub fn json_line(minute_start: u64, host: &str, session_id: &str, a: &MinuteAirtime, r: &RssiMinute) -> String {
+pub fn json_line(
+    minute_start: u64,
+    host: &str,
+    session_id: &str,
+    a: &MinuteAirtime,
+    r: &RssiMinute,
+) -> String {
     let mut rssi = serde_json::Map::new();
     for (s, src) in SOURCES.iter().enumerate() {
-        for ant in 0..2 {
-            let st = r.stat[s][ant];
+        for (ant, &st) in r.stat[s].iter().enumerate() {
             rssi.insert(
                 format!("{src}_a{ant}"),
                 serde_json::json!({"frames": st.frames, "median_dbm": r3(st.median), "sd_db": r3(st.sd)}),
@@ -562,8 +584,7 @@ pub fn json_line(minute_start: u64, host: &str, session_id: &str, a: &MinuteAirt
 pub fn rssi_prometheus_text(r: &RssiMinute) -> String {
     let mut stat = Vec::new();
     for (s, src) in SOURCES.iter().enumerate() {
-        for ant in 0..2 {
-            let st = r.stat[s][ant];
+        for (ant, &st) in r.stat[s].iter().enumerate() {
             for (name, v) in [("median", st.median), ("sd", st.sd)] {
                 if let Some(v) = v {
                     stat.push(format!("csid_frame_rssi_db{{source=\"{src}\",antenna=\"{ant}\",stat=\"{name}\"}} {v:.4}\n"));
@@ -575,8 +596,11 @@ pub fn rssi_prometheus_text(r: &RssiMinute) -> String {
     s.push_str("# HELP csid_frame_rssi_frames Received frames in the minute with a per-antenna signal, by source and antenna.\n");
     s.push_str("# TYPE csid_frame_rssi_frames gauge\n");
     for (i, src) in SOURCES.iter().enumerate() {
-        for ant in 0..2 {
-            s.push_str(&format!("csid_frame_rssi_frames{{source=\"{src}\",antenna=\"{ant}\"}} {}\n", r.stat[i][ant].frames));
+        for (ant, st) in r.stat[i].iter().enumerate() {
+            s.push_str(&format!(
+                "csid_frame_rssi_frames{{source=\"{src}\",antenna=\"{ant}\"}} {}\n",
+                st.frames
+            ));
         }
     }
     if !stat.is_empty() {
@@ -585,8 +609,8 @@ pub fn rssi_prometheus_text(r: &RssiMinute) -> String {
         stat.iter().for_each(|l| s.push_str(l));
     }
     let mut q = Vec::new();
-    for ant in 0..2 {
-        for (name, v) in ["0.5", "0.75", "0.9"].iter().zip(r.sd1s[ant]) {
+    for (ant, sd) in r.sd1s.iter().enumerate() {
+        for (name, v) in ["0.5", "0.75", "0.9"].iter().zip(*sd) {
             if let Some(v) = v {
                 q.push(format!("csid_frame_inj_rssi_sd_1s_db{{antenna=\"{ant}\",quantile=\"{name}\"}} {v:.4}\n"));
             }
@@ -609,7 +633,10 @@ pub fn write_textfile(
 ) -> std::io::Result<()> {
     let path = dir.join(FILE_NAME);
     let tmp = path.with_extension("prom.tmp");
-    std::fs::write(&tmp, prometheus_text(minute_start, a) + &rssi_prometheus_text(r))?;
+    std::fs::write(
+        &tmp,
+        prometheus_text(minute_start, a) + &rssi_prometheus_text(r),
+    )?;
     std::fs::rename(&tmp, &path)
 }
 
@@ -618,15 +645,29 @@ pub fn prometheus_text(minute_start: u64, a: &MinuteAirtime) -> String {
     let mut s = String::new();
     s.push_str("# HELP csid_airtime_minute_start_seconds Unix start of the minute the airtime describes.\n");
     s.push_str("# TYPE csid_airtime_minute_start_seconds gauge\n");
-    s.push_str(&format!("csid_airtime_minute_start_seconds {minute_start}\n"));
+    s.push_str(&format!(
+        "csid_airtime_minute_start_seconds {minute_start}\n"
+    ));
     s.push_str("# HELP csid_airtime_seconds Decoded-frame airtime in the minute (a lower bound on busy time), by source.\n");
     s.push_str("# TYPE csid_airtime_seconds gauge\n");
-    s.push_str(&format!("csid_airtime_seconds{{source=\"injector\"}} {:.6}\n", a.injector_us / 1e6));
-    s.push_str(&format!("csid_airtime_seconds{{source=\"other\"}} {:.6}\n", a.other_us / 1e6));
+    s.push_str(&format!(
+        "csid_airtime_seconds{{source=\"injector\"}} {:.6}\n",
+        a.injector_us / 1e6
+    ));
+    s.push_str(&format!(
+        "csid_airtime_seconds{{source=\"other\"}} {:.6}\n",
+        a.other_us / 1e6
+    ));
     s.push_str("# HELP csid_airtime_frames Frames in the minute whose airtime was computed (known) or not (unknown).\n");
     s.push_str("# TYPE csid_airtime_frames gauge\n");
-    s.push_str(&format!("csid_airtime_frames{{rate=\"known\"}} {}\n", a.known_frames));
-    s.push_str(&format!("csid_airtime_frames{{rate=\"unknown\"}} {}\n", a.unknown_frames));
+    s.push_str(&format!(
+        "csid_airtime_frames{{rate=\"known\"}} {}\n",
+        a.known_frames
+    ));
+    s.push_str(&format!(
+        "csid_airtime_frames{{rate=\"unknown\"}} {}\n",
+        a.unknown_frames
+    ));
     s
 }
 
@@ -671,7 +712,14 @@ mod tests {
         // present: MCS (bit 19). Field at offset 8: known 0x07, flags 0 (20 MHz, long GI), mcs 7.
         let f = frame(1 << 19, &[0x07, 0x00, 7], 1000);
         let p = parse(&f).unwrap();
-        assert_eq!(p.ht, Some(Ht { mcs: 7, bw_mhz: 20, short_gi: false }));
+        assert_eq!(
+            p.ht,
+            Some(Ht {
+                mcs: 7,
+                bw_mhz: 20,
+                short_gi: false
+            })
+        );
         // N_DBPS 52 * 5 = 260; ceil((16 + 8000 + 6) / 260) = 31 symbols; preamble 36.
         assert_eq!(duration_us(&p, true), Some(36.0 + 31.0 * 4.0));
     }
@@ -684,10 +732,21 @@ mod tests {
         fields.extend_from_slice(&[0x44, 0x00, 0x04, 4, 0x92, 0, 0, 0, 0, 0, 0, 0]);
         let f = frame((1 << 1) | (1 << 21), &fields, 1500);
         let p = parse(&f).unwrap();
-        assert_eq!(p.vht, Some(Vht { mcs: 9, nss: 2, bw_mhz: 80, short_gi: true }));
+        assert_eq!(
+            p.vht,
+            Some(Vht {
+                mcs: 9,
+                nss: 2,
+                bw_mhz: 80,
+                short_gi: true
+            })
+        );
         let ndbps: f64 = 234.0 * (20.0 / 3.0) * 2.0;
         let symbols = ((16.0 + 12000.0 + 6.0) / ndbps).ceil();
-        assert_eq!(duration_us(&p, true), Some(20.0 + 8.0 + 4.0 + 8.0 + 4.0 + symbols * 3.6));
+        assert_eq!(
+            duration_us(&p, true),
+            Some(20.0 + 8.0 + 4.0 + 8.0 + 4.0 + symbols * 3.6)
+        );
     }
 
     #[test]
@@ -760,7 +819,13 @@ mod tests {
         let mut r = FrameRssi::default();
         // Second 100: 60 injector frames alternating -60/-62 on antenna 0, constant -50 on 1.
         for i in 0..60 {
-            let p = parse(&ax210_frame(-55, if i % 2 == 0 { -60 } else { -62 }, -50, 10)).unwrap();
+            let p = parse(&ax210_frame(
+                -55,
+                if i % 2 == 0 { -60 } else { -62 },
+                -50,
+                10,
+            ))
+            .unwrap();
             r.note(&p, true, 100);
         }
         // Second 101: only 10 injector frames, below the minimum: no second SD.
@@ -775,7 +840,11 @@ mod tests {
         assert_eq!(m.seconds, [1, 1]);
         let expected = (60.0f64 / 59.0).sqrt();
         assert!((m.sd1s[0][0].unwrap() - expected).abs() < 1e-9);
-        assert_eq!(m.sd1s[1][0], Some(0.0), "a constant antenna has zero spread, not none");
+        assert_eq!(
+            m.sd1s[1][0],
+            Some(0.0),
+            "a constant antenna has zero spread, not none"
+        );
         assert_eq!(r.take().stat[0][0].frames, 0, "take starts a fresh minute");
     }
 
@@ -783,15 +852,32 @@ mod tests {
     fn the_rssi_text_has_one_help_per_family_and_omits_absent_values() {
         let mut r = FrameRssi::default();
         for i in 0..60 {
-            r.note(&parse(&ax210_frame(-55, -60 - (i % 2), -50, 10)).unwrap(), true, 7);
+            r.note(
+                &parse(&ax210_frame(-55, -60 - (i % 2), -50, 10)).unwrap(),
+                true,
+                7,
+            );
         }
         let t = rssi_prometheus_text(&r.take());
-        for name in ["csid_frame_rssi_frames", "csid_frame_rssi_db", "csid_frame_inj_rssi_sd_1s_db"] {
+        for name in [
+            "csid_frame_rssi_frames",
+            "csid_frame_rssi_db",
+            "csid_frame_inj_rssi_sd_1s_db",
+        ] {
             assert_eq!(t.matches(&format!("# HELP {name} ")).count(), 1, "{name}");
         }
         assert!(t.contains("csid_frame_rssi_frames{source=\"other\",antenna=\"0\"} 0"));
-        assert!(!t.contains("source=\"other\",antenna=\"0\",stat="), "no frames, no value");
-        let line = json_line(60, "monad03", "s", &MinuteAirtime::default(), &RssiMinute::default());
+        assert!(
+            !t.contains("source=\"other\",antenna=\"0\",stat="),
+            "no frames, no value"
+        );
+        let line = json_line(
+            60,
+            "monad03",
+            "s",
+            &MinuteAirtime::default(),
+            &RssiMinute::default(),
+        );
         assert!(line.contains("\"frame_rssi\"") && line.contains("\"injector_rssi_sd_1s\""));
     }
 
@@ -803,11 +889,20 @@ mod tests {
 
     #[test]
     fn the_text_has_one_help_per_family() {
-        let a = MinuteAirtime { injector_us: 1.5e6, other_us: 2e5, known_frames: 10, unknown_frames: 2 };
+        let a = MinuteAirtime {
+            injector_us: 1.5e6,
+            other_us: 2e5,
+            known_frames: 10,
+            unknown_frames: 2,
+        };
         let t = prometheus_text(60, &a);
         assert!(t.contains("csid_airtime_seconds{source=\"injector\"} 1.500000"));
         assert!(t.contains("csid_airtime_frames{rate=\"unknown\"} 2"));
-        for name in ["csid_airtime_minute_start_seconds", "csid_airtime_seconds", "csid_airtime_frames"] {
+        for name in [
+            "csid_airtime_minute_start_seconds",
+            "csid_airtime_seconds",
+            "csid_airtime_frames",
+        ] {
             assert_eq!(t.matches(&format!("# HELP {name} ")).count(), 1);
         }
     }

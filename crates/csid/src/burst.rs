@@ -175,8 +175,14 @@ impl BurstStats {
             windows: self.sds.len(),
             p75: quantile(&self.sds, 0.75),
             p90: quantile(&self.sds, 0.90),
-            chain_p75: [chain(&self.sds_chain[0], 0.75), chain(&self.sds_chain[1], 0.75)],
-            chain_p90: [chain(&self.sds_chain[0], 0.90), chain(&self.sds_chain[1], 0.90)],
+            chain_p75: [
+                chain(&self.sds_chain[0], 0.75),
+                chain(&self.sds_chain[1], 0.75),
+            ],
+            chain_p90: [
+                chain(&self.sds_chain[0], 0.90),
+                chain(&self.sds_chain[1], 0.90),
+            ],
             inj_frames: self.inj_frames,
             ambient_frames: self.ambient_frames,
             ambient: [0, 1].map(|c| ChainStat {
@@ -217,9 +223,9 @@ impl BurstStats {
         }
         if !is_injector(src_mac) {
             self.ambient_frames += 1;
-            for c in 0..2 {
+            for (c, acc) in self.ambient.iter_mut().enumerate() {
                 if let Some(r) = rssi_chain(rssi, nrx, c) {
-                    self.ambient[c].push(r as f64);
+                    acc.push(r as f64);
                 }
             }
             return done;
@@ -234,9 +240,9 @@ impl BurstStats {
         if let Some(r) = rssi_max(rssi, nrx) {
             self.rssi.push(r as f64);
         }
-        for c in 0..2 {
+        for (c, acc) in self.rssi_chain.iter_mut().enumerate() {
             if let Some(r) = rssi_chain(rssi, nrx, c) {
-                self.rssi_chain[c].push(r as f64);
+                acc.push(r as f64);
             }
         }
         done
@@ -263,14 +269,18 @@ pub fn prometheus_text(m: &Minute) -> String {
         s.push_str("# TYPE csid_burst_inj_rssi_sd_db gauge\n");
     }
     for (q, v) in quantiles {
-        s.push_str(&format!("csid_burst_inj_rssi_sd_db{{quantile=\"{q}\"}} {v:.4}\n"));
+        s.push_str(&format!(
+            "csid_burst_inj_rssi_sd_db{{quantile=\"{q}\"}} {v:.4}\n"
+        ));
     }
 
     let mut chain_samples = Vec::new();
     for (c, name) in CHAINS.iter().enumerate() {
         for (q, v) in [("0.75", m.chain_p75[c]), ("0.9", m.chain_p90[c])] {
             if let Some(v) = v {
-                chain_samples.push(format!("csid_burst_inj_rssi_sd_chain_db{{chain=\"{name}\",quantile=\"{q}\"}} {v:.4}\n"));
+                chain_samples.push(format!(
+                    "csid_burst_inj_rssi_sd_chain_db{{chain=\"{name}\",quantile=\"{q}\"}} {v:.4}\n"
+                ));
             }
         }
     }
@@ -291,7 +301,9 @@ pub fn prometheus_text(m: &Minute) -> String {
     for (c, name) in CHAINS.iter().enumerate() {
         for (stat, v) in [("median", m.ambient[c].median), ("sd", m.ambient[c].sd)] {
             if let Some(v) = v {
-                amb_samples.push(format!("csid_burst_ambient_rssi_db{{chain=\"{name}\",stat=\"{stat}\"}} {v:.4}\n"));
+                amb_samples.push(format!(
+                    "csid_burst_ambient_rssi_db{{chain=\"{name}\",stat=\"{stat}\"}} {v:.4}\n"
+                ));
             }
         }
     }
@@ -375,7 +387,9 @@ mod tests {
             b.observe(base + 2_000_000_000 + i * 1_000_000, &INJ, &[-50, 0], 2);
         }
         // An ambient frame inside the minute is counted, not windowed.
-        assert!(b.observe(base + 5_000_000_000, &OTHER, &[-40, -44], 2).is_none());
+        assert!(b
+            .observe(base + 5_000_000_000, &OTHER, &[-40, -44], 2)
+            .is_none());
         // Since 2026-10-29 any frame of the next minute closes the previous one.
         let m = b
             .observe(base + 61_000_000_000, &OTHER, &[-40, 0], 2)
@@ -397,9 +411,13 @@ mod tests {
         let mut b = BurstStats::new(2.0, 3);
         let base: u64 = 1_800_000_000 * 1_000_000_000;
         for i in 0..4u64 {
-            assert!(b.observe(base + i * 1_000_000_000, &OTHER, &[-50 - i as i16, -60], 2).is_none());
+            assert!(b
+                .observe(base + i * 1_000_000_000, &OTHER, &[-50 - i as i16, -60], 2)
+                .is_none());
         }
-        let m = b.observe(base + 60_000_000_000, &OTHER, &[-50, -60], 2).expect("closed");
+        let m = b
+            .observe(base + 60_000_000_000, &OTHER, &[-50, -60], 2)
+            .expect("closed");
         assert_eq!((m.windows, m.inj_frames, m.ambient_frames), (0, 0, 4));
         assert_eq!((m.p75, m.chain_p75), (None, [None, None]));
         assert!((m.ambient[0].sd.unwrap() - (5.0f64 / 3.0).sqrt()).abs() < 1e-12);
@@ -407,7 +425,10 @@ mod tests {
         assert!(t.contains("csid_burst_windows 0"));
         assert!(t.contains("csid_burst_ambient_frames 4"));
         assert!(t.contains("csid_burst_ambient_rssi_db{chain=\"b\",stat=\"median\"} -60.0000"));
-        assert!(!t.contains("csid_burst_inj_rssi_sd_db{"), "no injector quantile is written as a value");
+        assert!(
+            !t.contains("csid_burst_inj_rssi_sd_db{"),
+            "no injector quantile is written as a value"
+        );
     }
 
     #[test]
@@ -427,7 +448,16 @@ mod tests {
             chain_p90: [p90, None],
             inj_frames: windows as u64 * 100,
             ambient_frames: 7,
-            ambient: [ChainStat { median: Some(-61.0), sd: Some(1.5) }, ChainStat { median: None, sd: None }],
+            ambient: [
+                ChainStat {
+                    median: Some(-61.0),
+                    sd: Some(1.5),
+                },
+                ChainStat {
+                    median: None,
+                    sd: None,
+                },
+            ],
         }
     }
 
@@ -438,7 +468,10 @@ mod tests {
         assert!(t.contains("csid_burst_windows 0"));
         assert!(!t.contains("csid_burst_inj_rssi_sd_db{"));
         assert!(!t.contains("csid_burst_inj_rssi_sd_chain_db{"));
-        assert!(!t.contains("chain=\"b\",stat="), "an absent chain writes no sample");
+        assert!(
+            !t.contains("chain=\"b\",stat="),
+            "an absent chain writes no sample"
+        );
         let m = minute(30, Some(1.5), Some(2.0));
         let t = prometheus_text(&m);
         assert!(t.contains("csid_burst_inj_rssi_sd_db{quantile=\"0.75\"} 1.5000"));

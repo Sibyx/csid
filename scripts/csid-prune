@@ -121,7 +121,7 @@ GRACE_MINUTES=$(( GRACE_DAYS * 1440 ))
 [[ -d "$SPOOL" ]] || { echo "csid-prune: spool $SPOOL missing" >&2; exit 0; }
 
 # The one definition of what may stay off the bucket, shared with csid-sync.
-# shellcheck source=csid-withhold.sh
+# shellcheck source-path=SCRIPTDIR source=csid-withhold.sh
 source "${BASH_SOURCE[0]%/*}/csid-withhold.sh"
 
 # rclone env-var backend: no rclone.conf on the fleet. Mirrors csid-sync so the

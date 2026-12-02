@@ -116,7 +116,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck rclone jq
-          shellcheck scripts/csid-sync scripts/csid-prune tests/prune.sh tests/sync.sh
+          # -x follows `source csid-withhold.sh` (each script's
+          # `source-path=SCRIPTDIR` directive finds it), and the helper is
+          # linted on its own as well.
+          shellcheck -x scripts/csid-sync scripts/csid-prune scripts/csid-withhold.sh tests/prune.sh tests/sync.sh
       - name: csid-prune invariants
         run: tests/prune.sh
       # The upload half of the same contract: everything no longer being

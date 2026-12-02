@@ -518,7 +518,16 @@ pub fn spawn(
     counters: std::sync::Arc<CensusCounters>,
     airtime_textfile_dir: Option<std::path::PathBuf>,
 ) -> Result<CensusHandle> {
-    imp::spawn(dir, monitor, host, session_id, cfg, stop, counters, airtime_textfile_dir)
+    imp::spawn(
+        dir,
+        monitor,
+        host,
+        session_id,
+        cfg,
+        stop,
+        counters,
+        airtime_textfile_dir,
+    )
 }
 
 #[cfg(target_os = "linux")]
