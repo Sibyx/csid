@@ -507,6 +507,28 @@ impl FleetKey {
         hmac_sha256(&self.0, &msg)
     }
 
+    /// The pseudonym csiscope's stream uplink puts in place of a CSI record's
+    /// `src_mac` before the record leaves the node:
+    /// `HMAC-SHA256(key, STREAM_MAC_SCHEME ‖ day_be64 ‖ mac)[..6]`, with the
+    /// locally-administered bit set and the group bit cleared so it still reads
+    /// as a unicast, randomised MAC.
+    ///
+    /// Same privacy shape as the BLE pseudonyms: one transmitter has one
+    /// pseudonym on every node for the UTC day, so links can be compared across
+    /// nodes, and a finished day is unlinkable once its key is gone. The scheme
+    /// tag keeps it from ever colliding with a BLE salt.
+    pub fn stream_mac(&self, day: u64, mac: [u8; 6]) -> [u8; 6] {
+        let mut msg = Vec::with_capacity(STREAM_MAC_SCHEME.len() + 14);
+        msg.extend_from_slice(STREAM_MAC_SCHEME.as_bytes());
+        msg.extend_from_slice(&day.to_be_bytes());
+        msg.extend_from_slice(&mac);
+        let h = hmac_sha256(&self.0, &msg);
+        let mut out = [0u8; 6];
+        out.copy_from_slice(&h[..6]);
+        out[0] = (out[0] | 0x02) & !0x01;
+        out
+    }
+
     /// `SHA-256(FLEET_RATCHET_SCHEME ‖ key)`: the next day's key. One-way, so
     /// holding day d+1 says nothing about day d.
     fn next_day(&self) -> FleetKey {
@@ -523,6 +545,9 @@ impl FleetKey {
 
 /// Domain tag of the daily key ratchet.
 pub const FLEET_RATCHET_SCHEME: &str = "csid-ble-fleet-ratchet/1";
+/// Domain tag of the CSI source-MAC pseudonym on the stream uplink
+/// ([`FleetKey::stream_mac`]).
+pub const STREAM_MAC_SCHEME: &str = "csid-stream-mac/1";
 /// First line of the key file; a different format is a different tag.
 pub const FLEET_KEY_FILE_SCHEMA: &str = "csid-ble-fleet-key/2";
 /// A node never ratchets further than this in one step. A clock that jumps
@@ -655,6 +680,21 @@ impl FleetKeyChain {
             self.key = key;
         }
         Ok(Some(self.key.clone()))
+    }
+
+    /// [`key_for_day`](Self::key_for_day) for a reader that must never write
+    /// the file: csiscope holds the chain in memory only, steps it forward
+    /// itself and drops the old day's key as it does, so it neither races
+    /// csid's ratchet nor keeps a finished day's key alive.
+    pub fn key_for_day_in_memory(&mut self, day: u64) -> Option<FleetKey> {
+        if day < self.day || day - self.day > MAX_RATCHET_DAYS {
+            return None;
+        }
+        for _ in self.day..day {
+            self.key = self.key.next_day();
+        }
+        self.day = day;
+        Some(self.key.clone())
     }
 }
 
@@ -1919,6 +1959,48 @@ mod tests {
             hex32(&mac),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
+    }
+
+    #[test]
+    fn stream_mac_is_a_stable_unicast_local_pseudonym_per_day() {
+        let key = FleetKey::from_bytes([0x5a; 32]);
+        let mac = [0x3c, 0x22, 0xfb, 0x01, 0x02, 0x03];
+        let a = key.stream_mac(20_790, mac);
+        assert_eq!(
+            a,
+            key.stream_mac(20_790, mac),
+            "deterministic within the day"
+        );
+        assert_ne!(a, key.stream_mac(20_791, mac), "a new day, a new pseudonym");
+        assert_ne!(
+            a,
+            key.stream_mac(20_790, [0x3c, 0x22, 0xfb, 0x01, 0x02, 0x04])
+        );
+        assert_ne!(a, mac);
+        assert_eq!(a[0] & 0x03, 0x02, "locally administered, unicast");
+        let other = FleetKey::from_bytes([0x5b; 32]);
+        assert_ne!(
+            a,
+            other.stream_mac(20_790, mac),
+            "another key, another pseudonym"
+        );
+    }
+
+    #[test]
+    fn the_in_memory_chain_steps_forward_and_never_back() {
+        let seed = FleetKey::from_bytes([0xa1; 32]);
+        let mut chain = FleetKeyChain::in_memory(100, seed.clone());
+        let d102 = chain.key_for_day_in_memory(102).unwrap();
+        assert_eq!(d102.0, seed.next_day().next_day().0);
+        assert!(
+            chain.key_for_day_in_memory(101).is_none(),
+            "a past day is gone"
+        );
+        assert_eq!(chain.day(), 102);
+        assert!(chain
+            .key_for_day_in_memory(102 + MAX_RATCHET_DAYS + 1)
+            .is_none());
+        assert_eq!(chain.day(), 102, "a broken clock moves nothing");
     }
 
     #[test]

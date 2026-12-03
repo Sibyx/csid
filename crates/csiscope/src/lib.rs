@@ -42,6 +42,7 @@ pub mod pipeline;
 pub mod server;
 pub mod state;
 pub mod tones;
+pub mod uplink;
 pub mod wire;
 
 /// Records held for the windowed views. At the measured 608 Hz ceiling this is

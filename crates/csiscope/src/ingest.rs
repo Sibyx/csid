@@ -160,12 +160,16 @@ fn accept(hub: &Hub, bytes: &[u8]) {
         );
     }
 
+    let rec = Arc::new(dg.record);
+    // The on-demand stream uplink (uplink.rs): one atomic load when nobody
+    // listens, a bounded non-blocking hand-over when somebody does.
+    crate::uplink::offer(dg.session_uid, dg.seq, gap, &rec);
     hub.push(Sample {
         session_uid: dg.session_uid,
         seq: dg.seq,
         ftm_ticks,
         recv_ns: now_ns(),
-        rec: Arc::new(dg.record),
+        rec,
     });
 }
 

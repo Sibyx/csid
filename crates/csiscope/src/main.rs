@@ -99,6 +99,37 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_COEFF_BUDGET)]
     coeff_budget: usize,
 
+    /// Send this node's CSI to the lab's NATS server while somebody listens
+    /// (`nats://stream.monad.internal:4222`). Off when absent. The password
+    /// comes from `CSISCOPE_UPLINK_PASSWORD`, never from the command line.
+    #[arg(long, value_name = "URL")]
+    uplink: Option<String>,
+
+    /// Node name in the subjects (`csi.<node>.*`). Default: the hostname.
+    #[arg(long)]
+    uplink_node: Option<String>,
+
+    /// NATS user. Default: `node-<node>`.
+    #[arg(long)]
+    uplink_user: Option<String>,
+
+    /// The fleet key the MAC pseudonyms derive from (read only, never written).
+    #[arg(long, default_value = csid::ble::DEFAULT_FLEET_KEY_PATH)]
+    uplink_fleet_key: PathBuf,
+
+    /// A MAC sent in clear rather than pseudonymised: the lab's own injectors
+    /// (repeatable).
+    #[arg(long, value_name = "MAC")]
+    uplink_clear_mac: Vec<String>,
+
+    /// Records queued for the uplink before it drops (and counts) the newest.
+    #[arg(long, default_value_t = 1024)]
+    uplink_queue: usize,
+
+    /// Seconds between heartbeats on `stat.<node>`.
+    #[arg(long, default_value_t = 5)]
+    uplink_stat_secs: u64,
+
     /// Increase log verbosity (repeatable).
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -134,6 +165,37 @@ fn run(cli: Cli) -> Result<()> {
         status,
     );
     ingest::spawn(source, hub.clone())?;
+
+    if let Some(url) = &cli.uplink {
+        let node = match &cli.uplink_node {
+            Some(n) => n.clone(),
+            None => std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+                .context("--uplink needs --uplink-node when the hostname cannot be read")?
+                .trim()
+                .to_string(),
+        };
+        let password = std::env::var("CSISCOPE_UPLINK_PASSWORD")
+            .context("--uplink needs CSISCOPE_UPLINK_PASSWORD in the environment")?;
+        let clear_macs = cli
+            .uplink_clear_mac
+            .iter()
+            .map(|m| csiscope::uplink::parse_mac(m))
+            .collect::<Result<Vec<_>>>()?;
+        csiscope::uplink::spawn(csiscope::uplink::Config {
+            url: url.clone(),
+            user: cli
+                .uplink_user
+                .clone()
+                .unwrap_or_else(|| format!("node-{node}")),
+            node,
+            password,
+            fleet_key: Some(cli.uplink_fleet_key.clone()),
+            clear_macs,
+            queue: cli.uplink_queue,
+            stat_every: std::time::Duration::from_secs(cli.uplink_stat_secs.max(1)),
+        })?;
+    }
 
     if cli.read_only {
         tracing::info!("--read-only is accepted and ignored: the console has no write surface");
