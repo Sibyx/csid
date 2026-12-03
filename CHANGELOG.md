@@ -16,6 +16,39 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+No sidecar field changes meaning and no schema identifier bumps; the new field
+has a serde default, and a 0.7.0 profile parses unchanged. A minor bump because
+`summary.link_clients` is new: under an unchanged number the lake could not
+tell these sessions from 0.7.0. The fleet ran `f3fe6a8` (0.7.0) from
+2026-12-03. `bbf6c0e` ("NATS compatibility") changed `crates/csid/src/ble.rs`
+after that deploy and ships in this release; its entry is owed by its author.
+
+### Added
+
+- **`summary.link_clients`: every client of an access point over the whole
+  session** (`capture.mode = "ap"`). A thread reads the station table
+  (`iw dev <ap> station dump`) and, with `[ap].dhcp_range`, dnsmasq's lease file
+  every 10 s, and keeps one record per MAC: the last leased address, the first
+  and last poll that saw it associated, the polls it was associated, the
+  associations seen (absent at the previous poll, or a `connected time` that
+  fell), the first and last poll that saw its lease, and the largest
+  `rx packets`. One last poll runs at close while the access point still runs.
+  `summary.link_stations` and `summary.dhcp_leases` are read at close only, so a
+  phone that left long before the close was in neither: on a 20 h open-day
+  session with 10-min leases, nearly every phone. No hostname is read or kept.
+  Times are Unix seconds on the node clock. Unit-tested merge only; not yet run
+  on hardware.
+
+### Fixed
+
+- **`csid@.service` gains `CAP_NET_BIND_SERVICE`.** The unit runs as root with a
+  capability bounding set, and the dnsmasq child of `[ap].dhcp_range` (0.7.0)
+  inherits that set. Without the capability dnsmasq cannot bind UDP 67, and the
+  access point session fails 500 ms after dnsmasq starts. Found by reading the
+  unit, not on hardware: 0.7.0 DHCP has not run on a node yet.
+
 ## [0.7.0] - 2026-12-03
 
 No sidecar field changes meaning and no schema identifier bumps; every new key

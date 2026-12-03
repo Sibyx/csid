@@ -348,6 +348,11 @@ pub struct SummaryMeta {
     /// listed; its frames are still in the capture under its address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_stations: Option<Vec<crate::link::StationInfo>>,
+    /// Access point (0.8.0): every client of the whole session, from a poll of
+    /// the station table and the lease file every 10 s, with first and last
+    /// seen times. Unlike `link_stations`, a client that left early is listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_clients: Option<Vec<crate::link::LinkClient>>,
     /// Access point with `[ap].dhcp_range` (0.7.0): the leases dnsmasq held at
     /// close. A lease that expired earlier is not listed. No hostname is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]

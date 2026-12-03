@@ -31,9 +31,13 @@ IOSchedulingPriority=2
 
 # Privileges: CAP_NET_ADMIN for interface/monitor setup and netlink; CAP_NET_RAW
 # for the two raw sockets (AF_PACKET injection, AF_BLUETOOTH/HCI BLE co-capture);
-# nothing more.
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_NICE
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_NICE
+# CAP_NET_BIND_SERVICE for the dnsmasq child of an access point with
+# `[ap].dhcp_range` (0.7.0), which binds UDP 67. The unit runs as root, so the
+# bounding set is what limits it, and a child inherits the set: without this
+# capability dnsmasq cannot bind its port. hostapd binds no port, so 0.5.0 and
+# 0.6.0 never needed it. Nothing more.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_NICE CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_NICE CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 
 # Filesystem hardening. debugfs must stay readable/writable for the CSI knobs.

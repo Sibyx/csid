@@ -466,6 +466,20 @@ stops `hostapd`:
   dnsmasq's own log (errors only) is copied to `dnsmasq.log` in the session
   root.
 
+**During the session** (0.8.0) an access point session polls both tables every
+10 s and keeps `summary.link_clients`: one record per MAC that was ever
+associated or leased, with the last leased IP, the first and last poll that saw
+it associated (`first_assoc_unix`, `last_assoc_unix`), `assoc_polls` (times
+10 s is about its time associated), `associations` (absent at the previous
+poll, or a `connected time` that fell), the first and last poll that saw its
+lease, and the largest `rx packets`. Use it, not the two close-time tables, to
+join a client that left early to its frames. No hostname is read. Times are the
+node clock in Unix seconds.
+
+The dnsmasq child binds UDP 67, so `csid@.service` carries
+`CAP_NET_BIND_SERVICE` in its capability bounding set (0.8.0). A unit from 0.7.0
+lacks it, and a `dhcp_range` session under that unit fails when dnsmasq starts.
+
 `[radio].channel` and `[radio].width` set the access point (HT20, HT40±, 80MHz
 on 5 GHz; 160 MHz is refused). An 80 MHz HE access point on ch149 centres on
 5775 MHz (`vht_oper_centr_freq_seg0_idx = 155`).

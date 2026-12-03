@@ -38,9 +38,9 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
@@ -134,6 +134,136 @@ pub fn parse_leases(text: &str) -> Vec<DhcpLease> {
         .collect()
 }
 
+/// How often an access point session reads its station table and lease file.
+pub const CLIENT_POLL: Duration = Duration::from_secs(10);
+
+/// One client of the access point over the whole session (`summary.link_clients`).
+///
+/// `summary.link_stations` and `summary.dhcp_leases` are read at close only, so
+/// a phone that left an hour before the close is in neither. This record is
+/// built from a poll every [`CLIENT_POLL`] for the whole session, so every
+/// client that associated or held a lease is listed with when. Times are Unix
+/// seconds on the node clock (no RTC: a clock step moves them). No hostname is
+/// read or kept.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LinkClient {
+    pub mac: String,
+    /// The last address dnsmasq leased to it; absent without `[ap].dhcp_range`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// First and last poll that found it in the station table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_assoc_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_assoc_unix: Option<u64>,
+    /// Polls that found it associated; times [`CLIENT_POLL`] is about the time
+    /// it spent associated.
+    #[serde(default)]
+    pub assoc_polls: u64,
+    /// Associations seen: absent at the previous poll, or a `connected time`
+    /// below the previous one (it left and came back between two polls).
+    #[serde(default)]
+    pub associations: u64,
+    /// First and last poll that found a lease for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_lease_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lease_unix: Option<u64>,
+    /// Largest `rx packets` the station table showed. The counter restarts at
+    /// each association, so with `associations > 1` this is the largest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_packets_max: Option<u64>,
+}
+
+/// The session's client history, fed one poll at a time.
+#[derive(Debug, Default)]
+pub struct ClientLog {
+    clients: std::collections::BTreeMap<String, LinkClient>,
+    /// `connected time` per MAC at the previous poll; absent = not associated.
+    previous: std::collections::HashMap<String, u64>,
+}
+
+impl ClientLog {
+    fn entry(&mut self, mac: &str) -> &mut LinkClient {
+        self.clients
+            .entry(mac.to_string())
+            .or_insert_with(|| LinkClient {
+                mac: mac.to_string(),
+                ..LinkClient::default()
+            })
+    }
+
+    /// Merge one poll: the station table and the leases read at `now_unix`.
+    pub fn observe(&mut self, now_unix: u64, stations: &[StationInfo], leases: &[DhcpLease]) {
+        let mut seen = std::collections::HashMap::new();
+        for st in stations {
+            let mac = st.mac.to_ascii_lowercase();
+            if mac.is_empty() {
+                continue;
+            }
+            let connected = st.connected_s.unwrap_or(0);
+            let new_association = match self.previous.get(&mac) {
+                None => true,
+                Some(&prev) => connected < prev,
+            };
+            let c = self.entry(&mac);
+            c.first_assoc_unix.get_or_insert(now_unix);
+            c.last_assoc_unix = Some(now_unix);
+            c.assoc_polls += 1;
+            if new_association {
+                c.associations += 1;
+            }
+            if let Some(rx) = st.rx_packets {
+                c.rx_packets_max = Some(c.rx_packets_max.map_or(rx, |m| m.max(rx)));
+            }
+            seen.insert(mac, connected);
+        }
+        self.previous = seen;
+        for lease in leases {
+            let mac = lease.mac.to_ascii_lowercase();
+            if mac.is_empty() {
+                continue;
+            }
+            let c = self.entry(&mac);
+            c.ip = Some(lease.ip.clone());
+            c.first_lease_unix.get_or_insert(now_unix);
+            c.last_lease_unix = Some(now_unix);
+        }
+    }
+
+    /// Every client seen so far, ordered by MAC.
+    pub fn clients(&self) -> Vec<LinkClient> {
+        self.clients.values().cloned().collect()
+    }
+}
+
+/// The running poll of [`ClientLog`] (an access point session).
+struct ClientPoll {
+    stop: Arc<AtomicBool>,
+    log: Arc<Mutex<ClientLog>>,
+    handle: Option<JoinHandle<()>>,
+    iface: String,
+    leases: Option<PathBuf>,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// One poll: the station table and, with DHCP, the lease file.
+fn poll_clients(iface: &str, leases: Option<&std::path::Path>, log: &Mutex<ClientLog>) {
+    let stations = read_stations(iface);
+    let leases = leases
+        .map(|p| parse_leases(&fs::read_to_string(p).unwrap_or_default()))
+        .unwrap_or_default();
+    if let Ok(mut l) = log.lock() {
+        l.observe(unix_now(), &stations, &leases);
+    }
+}
+
 fn parse_cidr(cidr: &str) -> Option<(u32, u32)> {
     let (ip, prefix) = cidr.split_once('/')?;
     let ip: Ipv4Addr = ip.parse().ok()?;
@@ -177,6 +307,7 @@ pub struct LinkGuard {
     workdir: Option<PathBuf>,
     traffic: Option<Traffic>,
     dhcp: Option<Dhcp>,
+    clients: Option<ClientPoll>,
 }
 
 impl LinkGuard {
@@ -189,7 +320,56 @@ impl LinkGuard {
             workdir: None,
             traffic: None,
             dhcp: None,
+            clients: None,
         }
+    }
+
+    /// Poll the access point's station table (and the lease file, when
+    /// [`LinkGuard::start_dhcp`] ran first) every [`CLIENT_POLL`] for the
+    /// session. Call after `start_dhcp`, so the poll knows the lease file.
+    pub fn start_client_log(&mut self, iface: &str) -> Result<()> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(ClientLog::default()));
+        let leases = self.dhcp.as_ref().map(|d| d.leases.clone());
+        let (t_stop, t_log, t_iface, t_leases) =
+            (stop.clone(), log.clone(), iface.to_string(), leases.clone());
+        let handle = thread::Builder::new()
+            .name("csid-link-clients".into())
+            .spawn(move || {
+                while !t_stop.load(Ordering::Relaxed) {
+                    poll_clients(&t_iface, t_leases.as_deref(), &t_log);
+                    // Sleep in short steps, so a stop is seen within a second.
+                    let until = Instant::now() + CLIENT_POLL;
+                    while Instant::now() < until && !t_stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .context("spawning the client poll thread")?;
+        tracing::info!(iface, poll_s = CLIENT_POLL.as_secs(), "client log started");
+        self.clients = Some(ClientPoll {
+            stop,
+            log,
+            handle: Some(handle),
+            iface: iface.to_string(),
+            leases,
+        });
+        Ok(())
+    }
+
+    /// Stop the poll, take one last reading and return every client of the
+    /// session. Call while the access point (and dnsmasq) still run. `None`
+    /// when no client log was started.
+    pub fn finish_clients(&mut self) -> Option<Vec<LinkClient>> {
+        let mut p = self.clients.take()?;
+        p.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = p.handle.take() {
+            let _ = h.join();
+        }
+        poll_clients(&p.iface, p.leases.as_deref(), &p.log);
+        let clients = p.log.lock().map(|l| l.clients()).unwrap_or_default();
+        tracing::info!(clients = clients.len(), "client log finished");
+        Some(clients)
     }
 
     /// Run dnsmasq on `iface` for the session (`[ap].dhcp_range`). Call after
@@ -328,6 +508,13 @@ impl LinkGuard {
 
 impl Drop for LinkGuard {
     fn drop(&mut self) {
+        // An error path that never reached `finish_clients`: stop the poll.
+        if let Some(mut p) = self.clients.take() {
+            p.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = p.handle.take() {
+                let _ = h.join();
+            }
+        }
         if let Some(mut t) = self.traffic.take() {
             t.stop.store(true, Ordering::Relaxed);
             if let Some(h) = t.handle.take() {
@@ -1124,6 +1311,64 @@ mod tests {
             "a /16 link around the management /22"
         );
         assert_eq!(overlapping_address("", "ap0", "10.149.0.1/24"), None);
+    }
+
+    /// A phone that left early is still listed, with when it was there; a
+    /// reassociation between two polls counts; the lease adds the address.
+    #[test]
+    fn the_client_log_keeps_clients_that_left() {
+        let st = |mac: &str, connected: u64, rx: u64| StationInfo {
+            mac: mac.into(),
+            connected_s: Some(connected),
+            rx_packets: Some(rx),
+            ..StationInfo::default()
+        };
+        let lease = |mac: &str, ip: &str| DhcpLease {
+            mac: mac.into(),
+            ip: ip.into(),
+            expires_unix: None,
+        };
+        let mut log = ClientLog::default();
+        log.observe(
+            100,
+            &[st("AA:00:00:00:00:01", 5, 40)],
+            &[lease("aa:00:00:00:00:01", "10.149.0.101")],
+        );
+        log.observe(
+            110,
+            &[
+                st("aa:00:00:00:00:01", 15, 900),
+                st("aa:00:00:00:00:02", 3, 10),
+            ],
+            &[],
+        );
+        // :01 left; :02 left and came back between polls (connected time fell).
+        log.observe(120, &[st("aa:00:00:00:00:02", 2, 5)], &[]);
+        log.observe(130, &[], &[]);
+        let c = log.clients();
+        assert_eq!(c.len(), 2);
+        let a = &c[0];
+        assert_eq!(a.mac, "aa:00:00:00:00:01", "lowercased, one record");
+        assert_eq!(a.ip.as_deref(), Some("10.149.0.101"));
+        assert_eq!(
+            (a.first_assoc_unix, a.last_assoc_unix),
+            (Some(100), Some(110))
+        );
+        assert_eq!((a.assoc_polls, a.associations), (2, 1));
+        assert_eq!(
+            (a.first_lease_unix, a.last_lease_unix),
+            (Some(100), Some(100))
+        );
+        assert_eq!(a.rx_packets_max, Some(900));
+        let b = &c[1];
+        assert_eq!((b.assoc_polls, b.associations), (2, 2));
+        assert_eq!(
+            (b.first_assoc_unix, b.last_assoc_unix),
+            (Some(110), Some(120))
+        );
+        assert_eq!(b.ip, None);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("hostname"), "{json}");
     }
 
     #[test]
