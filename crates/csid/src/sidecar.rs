@@ -123,6 +123,14 @@ pub struct CensusSummary {
     /// Beacons per BSSID — the access points on this channel, by their own
     /// announcement, for the whole session.
     pub beacons: Vec<TransmitterCount>,
+    /// 0.7.0, `[census].record_bfi`: reports written whole to `bfi.bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfi_recorded: Option<u64>,
+    /// Reports heard after `bfi.bin` reached `census.bfi_max_mb`, not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfi_dropped: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bfi_bytes: Option<u64>,
 }
 
 /// The channel survey taken on the management radio, at open and at close.

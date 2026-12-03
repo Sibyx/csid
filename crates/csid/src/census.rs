@@ -471,6 +471,113 @@ impl CensusLog {
     }
 }
 
+// -- beamforming reports, kept whole (0.7.0) ----------------------------------
+
+/// The beamforming-report log, `[census].record_bfi`.
+pub const BFI_NAME: &str = "bfi.bin";
+/// File magic and format version. A reader refuses anything else.
+pub const BFI_MAGIC: &[u8; 8] = b"CSIDBFI1";
+
+/// Append-only log of every VHT/HE compressed beamforming report the census
+/// classified, kept whole so the decoding is entirely offline.
+///
+/// Layout (little-endian): the 8-byte [`BFI_MAGIC`], then one record per frame:
+///
+/// | bytes | field |
+/// |---|---|
+/// | 8 | kernel receive time, ns since the epoch (0 when the socket gave none) |
+/// | 1 | 1 = VHT report (category 21), 2 = HE report (category 30) |
+/// | 4 | frame length `n` |
+/// | n | the frame as captured: radiotap header, then the MPDU |
+///
+/// The radiotap header stays because it carries the RSSI, the rate and the
+/// channel of the report. Nothing is parsed here; the census still never
+/// decodes a payload.
+pub struct BfiLog {
+    writer: BufWriter<File>,
+    bytes: u64,
+    cap: u64,
+    pub recorded: u64,
+    pub dropped: u64,
+}
+
+impl BfiLog {
+    pub fn create(dir: &Path, cap_mb: u64) -> Result<Self> {
+        let path = dir.join(BFI_NAME);
+        let file = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        writer.write_all(BFI_MAGIC)?;
+        Ok(BfiLog {
+            writer,
+            bytes: BFI_MAGIC.len() as u64,
+            cap: cap_mb.saturating_mul(1024 * 1024),
+            recorded: 0,
+            dropped: 0,
+        })
+    }
+
+    /// Append one report; past the cap it is counted, not written.
+    pub fn record(
+        &mut self,
+        kernel_ns: u64,
+        sounding: Sounding,
+        frame: &[u8],
+    ) -> std::io::Result<()> {
+        let size = 13 + frame.len() as u64;
+        if self.bytes + size > self.cap {
+            self.dropped += 1;
+            return Ok(());
+        }
+        let code: u8 = match sounding {
+            Sounding::VhtBfi => 1,
+            Sounding::HeBfi => 2,
+            Sounding::Ndpa => return Ok(()),
+        };
+        self.writer.write_all(&kernel_ns.to_le_bytes())?;
+        self.writer.write_all(&[code])?;
+        self.writer.write_all(&(frame.len() as u32).to_le_bytes())?;
+        self.writer.write_all(frame)?;
+        self.bytes += size;
+        self.recorded += 1;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<(u64, u64, u64)> {
+        self.writer
+            .flush()
+            .context("flushing the beamforming log")?;
+        self.writer
+            .get_ref()
+            .sync_all()
+            .context("fsyncing the beamforming log")?;
+        Ok((self.recorded, self.dropped, self.bytes))
+    }
+}
+
+/// Read a `bfi.bin` back: `(kernel_ns, sounding, frame)` per record. For tests
+/// and offline readers; stops at the first truncated record.
+pub fn read_bfi(bytes: &[u8]) -> Result<Vec<(u64, Sounding, Vec<u8>)>> {
+    anyhow::ensure!(bytes.starts_with(BFI_MAGIC), "not a csid beamforming log");
+    let mut out = Vec::new();
+    let mut at = BFI_MAGIC.len();
+    while at + 13 <= bytes.len() {
+        let ns = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let sounding = match bytes[at + 8] {
+            1 => Sounding::VhtBfi,
+            2 => Sounding::HeBfi,
+            other => anyhow::bail!("unknown report kind {other} at byte {at}"),
+        };
+        let n = u32::from_le_bytes(bytes[at + 9..at + 13].try_into().unwrap()) as usize;
+        let start = at + 13;
+        if start + n > bytes.len() {
+            break;
+        }
+        out.push((ns, sounding, bytes[start..start + n].to_vec()));
+        at = start + n;
+    }
+    Ok(out)
+}
+
 // -- outcome ------------------------------------------------------------------
 
 /// What the census thread hands back at close.
@@ -481,6 +588,8 @@ pub struct CensusOutcome {
     pub top: Vec<crate::sidecar::TransmitterCount>,
     pub beacons: Vec<crate::sidecar::TransmitterCount>,
     pub error: Option<String>,
+    /// `[census].record_bfi`: (recorded, dropped past the cap, bytes written).
+    pub bfi: Option<(u64, u64, u64)>,
 }
 
 /// Handle to the running census thread.
@@ -540,7 +649,10 @@ mod imp {
 
     use anyhow::{Context, Result};
 
-    use super::{classify, CensusCounters, CensusHandle, CensusLog, CensusOutcome, Minute, Totals};
+    use super::{
+        classify, BfiLog, CensusCounters, CensusHandle, CensusLog, CensusOutcome, Minute, Sounding,
+        Totals,
+    };
     use crate::config::CensusConfig;
     use crate::rawsock::{RxSocket, FRAME_BUF, PACKET_OUTGOING};
     use crate::util;
@@ -597,6 +709,12 @@ mod imp {
         // fails at setup, where the sidecar records it, rather than mid-run.
         let sock = RxSocket::open(monitor, "the frame census")?;
         let log = CensusLog::create(dir)?;
+        // Opened here too, so a file that cannot be created fails at setup.
+        let bfi = if cfg.record_bfi {
+            Some(BfiLog::create(dir, cfg.bfi_max_mb)?)
+        } else {
+            None
+        };
         let airtime_log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -622,6 +740,7 @@ mod imp {
                 run_loop(
                     sock,
                     log,
+                    bfi,
                     airtime,
                     &monitor,
                     &host,
@@ -639,6 +758,7 @@ mod imp {
     fn run_loop(
         sock: RxSocket,
         mut log: CensusLog,
+        mut bfi: Option<BfiLog>,
         mut airtime: AirtimeOut,
         monitor: &str,
         host: &str,
@@ -682,6 +802,16 @@ mod imp {
                             counters.note(&c);
                             totals.note(&c);
                             minute.note(&c);
+                            if let (Some(log), Some(s @ (Sounding::VhtBfi | Sounding::HeBfi))) =
+                                (bfi.as_mut(), c.sounding)
+                            {
+                                if let Err(e) = log.record(kernel_ns.unwrap_or(0), s, frame) {
+                                    counters.errors.fetch_add(1, Ordering::Relaxed);
+                                    if error.is_none() {
+                                        error = Some(format!("beamforming log append failed: {e}"));
+                                    }
+                                }
+                            }
                             let injector = c.ta.is_some_and(|ta| crate::burst::is_injector(&ta));
                             let phy = crate::airtime::parse(frame);
                             if let Some(p) = phy.as_ref() {
@@ -725,6 +855,14 @@ mod imp {
         if let Err(e) = log.finish() {
             error = Some(format!("closing the frame census failed: {e:#}"));
         }
+        let bfi = match bfi.map(BfiLog::finish) {
+            Some(Ok(counts)) => Some(counts),
+            Some(Err(e)) => {
+                error.get_or_insert(format!("closing the beamforming log failed: {e:#}"));
+                None
+            }
+            None => None,
+        };
         tracing::info!(
             frames_seen = counters.frames_seen.load(Ordering::Relaxed),
             transmitters = totals.per_ta.len(),
@@ -736,6 +874,7 @@ mod imp {
             top: totals.top_transmitters(cfg.top_n),
             beacons: totals.top_beacons(cfg.top_n),
             error,
+            bfi,
         }
     }
 
@@ -802,6 +941,52 @@ mod tests {
 
     const AP: [u8; 6] = [0x54, 0xd7, 0xe3, 0x2e, 0xa6, 0x91];
     const STA: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+    /// Reports are kept whole and read back byte for byte; past the cap they
+    /// are counted, never written; an NDP announcement is never a record.
+    #[test]
+    fn beamforming_reports_are_kept_whole_and_capped() {
+        let dir = std::env::temp_dir().join(format!("csid-bfi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vht = mgmt(13, 0, STA, AP, &[21, 0, 0x11, 0x22, 0x33]);
+        let he = mgmt(13, 0, STA, AP, &[30, 0, 0x44]);
+        assert_eq!(classify(&vht).unwrap().sounding, Some(Sounding::VhtBfi));
+
+        let mut log = BfiLog::create(&dir, 1).unwrap();
+        log.record(7, Sounding::VhtBfi, &vht).unwrap();
+        log.record(8, Sounding::HeBfi, &he).unwrap();
+        log.record(9, Sounding::Ndpa, &he).unwrap();
+        let (recorded, dropped, bytes) = log.finish().unwrap();
+        assert_eq!((recorded, dropped), (2, 0));
+        let file = std::fs::read(dir.join(BFI_NAME)).unwrap();
+        assert_eq!(file.len() as u64, bytes);
+        let back = read_bfi(&file).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0], (7, Sounding::VhtBfi, vht.clone()));
+        assert_eq!(back[1].1, Sounding::HeBfi);
+
+        // A 1 MiB cap and a ~600 KiB frame: the second one is dropped.
+        let big = vec![0u8; 600 * 1024];
+        let mut capped = BfiLog::create(&dir, 1).unwrap();
+        capped.record(1, Sounding::VhtBfi, &big).unwrap();
+        capped.record(2, Sounding::VhtBfi, &big).unwrap();
+        assert_eq!(capped.finish().unwrap().0..=1, 1..=1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_bfi_needs_the_census() {
+        let mut c = crate::config::CensusConfig {
+            record_bfi: true,
+            ..Default::default()
+        };
+        assert!(c.validate().is_err(), "a log with no census to feed it");
+        c.enabled = true;
+        c.validate().unwrap();
+        c.bfi_max_mb = 0;
+        assert!(c.validate().is_err());
+    }
 
     fn radiotap() -> Vec<u8> {
         let mut f = vec![0u8, 0];

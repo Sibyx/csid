@@ -356,6 +356,8 @@ must be read from the frame itself, in user space. This is that census.
 | `enabled` | bool | Off by default. One `AF_PACKET` socket and one thread on the monitor interface, shared code with `[timesync]`. Not available with `capture.mode = "sta"` or `"ap"`. |
 | `top_n` | int | Busiest transmitters and beaconing BSSIDs named in `summary.census`. Default 32. |
 | `max_transmitters` | int | Distinct transmitters tracked for the session total; beyond it `distinct_capped` is set rather than the table growing without bound on a channel full of randomised addresses. Default 4096. |
+| `record_bfi` | bool | 0.7.0, default off. Write every VHT/HE compressed beamforming report the census labels, whole (radiotap + MPDU), to `bfi.bin` (magic `CSIDBFI1`; per record: kernel ns, kind 1 VHT / 2 HE, length, frame). Needs `enabled`. Counts in `summary.census.bfi_recorded`/`bfi_dropped`/`bfi_bytes`. |
+| `bfi_max_mb` | int | 0.7.0, default 1024. Size cap of `bfi.bin` in MiB (1–16384); reports past it are counted as dropped, not written. |
 
 Artefact: `frame_census.jsonl` (schema `frame-census/1`), one line per
 `(minute, transmitter, bssid, kind, subtype, sounding)` with `frames` and

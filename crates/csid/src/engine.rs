@@ -1202,6 +1202,11 @@ fn finish_census(
         s.distinct_capped = o.distinct_capped;
         s.top = o.top;
         s.beacons = o.beacons;
+        if let Some((recorded, dropped, bytes)) = o.bfi {
+            s.bfi_recorded = Some(recorded);
+            s.bfi_dropped = Some(dropped);
+            s.bfi_bytes = Some(bytes);
+        }
         s.status = match (&o.error, s.frames_seen) {
             (Some(_), _) => "degraded",
             (None, 0) => "degraded",

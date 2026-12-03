@@ -16,6 +16,31 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
+No sidecar field changes meaning and no schema identifier bumps; every new key
+and field has a serde default, and a 0.6.0 profile parses unchanged. Nothing
+here is measured on hardware yet; the numbers below are from unit tests.
+
+### Added
+
+- **Beamforming reports kept whole: `[census].record_bfi`** (default off) and
+  `[census].bfi_max_mb` (default 1024). Every VHT (action category 21) and HE
+  (category 30) compressed beamforming report the frame census already labels
+  is appended, unparsed, to `bfi.bin` in the session root: an 8-byte magic
+  `CSIDBFI1`, then per report the kernel receive time (ns), the kind (1 VHT,
+  2 HE), the length and the frame exactly as captured (radiotap header, then
+  the MPDU), so the RSSI, rate and channel of each report travel with it and the
+  decoding is entirely offline. NDP announcements are counted, never written.
+  Past the size cap a report is counted (`summary.census.bfi_dropped`), not
+  written. The sidecar gains `summary.census.bfi_recorded`, `bfi_dropped`,
+  `bfi_bytes`. `census::read_bfi` reads the file back. A profile that sets
+  `record_bfi` without `[census].enabled` is refused. This is the passive half
+  of 802.11bf on infrastructure that already exists: a campus access point
+  that sounds its clients produces these reports in the clear, with no
+  transmitter of ours on the air. The reports carry client addresses, like
+  `frame_census.jsonl` already does.
+
 ## [0.6.0] - 2026-12-03
 
 No sidecar field changes meaning and no schema identifier bumps. Every new

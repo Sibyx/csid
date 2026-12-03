@@ -439,6 +439,19 @@ pub struct CensusConfig {
     /// channel full of randomised addresses.
     #[serde(default = "default_census_max_transmitters")]
     pub max_transmitters: usize,
+    /// 0.7.0: write every VHT/HE compressed beamforming report heard in the
+    /// clear, whole (radiotap + MPDU), to `bfi.bin`. Off by default: the
+    /// census otherwise never keeps a frame.
+    #[serde(default)]
+    pub record_bfi: bool,
+    /// 0.7.0: stop recording once `bfi.bin` reaches this size (MiB); the
+    /// sidecar counts the reports dropped after that.
+    #[serde(default = "default_census_bfi_max_mb")]
+    pub bfi_max_mb: u64,
+}
+
+fn default_census_bfi_max_mb() -> u64 {
+    1024
 }
 
 fn default_census_top_n() -> usize {
@@ -454,14 +467,28 @@ impl Default for CensusConfig {
             enabled: false,
             top_n: default_census_top_n(),
             max_transmitters: default_census_max_transmitters(),
+            record_bfi: false,
+            bfi_max_mb: default_census_bfi_max_mb(),
         }
     }
 }
 
 impl CensusConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.record_bfi && !self.enabled {
+            anyhow::bail!(
+                "census.record_bfi needs census.enabled: the beamforming reports are the \
+                 census's own frames, and no census reads them"
+            );
+        }
         if !self.enabled {
             return Ok(());
+        }
+        if self.record_bfi && !(1..=16384).contains(&self.bfi_max_mb) {
+            anyhow::bail!(
+                "census.bfi_max_mb must be 1..=16384 (got {})",
+                self.bfi_max_mb
+            );
         }
         if self.top_n == 0 || self.top_n > 1024 {
             anyhow::bail!("census.top_n must be 1..=1024 (got {})", self.top_n);
