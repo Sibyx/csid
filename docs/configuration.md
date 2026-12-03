@@ -356,7 +356,7 @@ must be read from the frame itself, in user space. This is that census.
 | `enabled` | bool | Off by default. One `AF_PACKET` socket and one thread on the monitor interface, shared code with `[timesync]`. Not available with `capture.mode = "sta"` or `"ap"`. |
 | `top_n` | int | Busiest transmitters and beaconing BSSIDs named in `summary.census`. Default 32. |
 | `max_transmitters` | int | Distinct transmitters tracked for the session total; beyond it `distinct_capped` is set rather than the table growing without bound on a channel full of randomised addresses. Default 4096. |
-| `record_bfi` | bool | 0.7.0, default off. Write every VHT/HE compressed beamforming report the census labels, whole (radiotap + MPDU), to `bfi.bin` (magic `CSIDBFI1`; per record: kernel ns, kind 1 VHT / 2 HE, length, frame). Needs `enabled`. Counts in `summary.census.bfi_recorded`/`bfi_dropped`/`bfi_bytes`. |
+| `record_bfi` | bool | 0.7.0, default off. Write every VHT/HE compressed beamforming report the census labels, whole (radiotap + MPDU), to `bfi.bin` (magic `CSIDBFI1`; per record: kernel ns, kind 1 VHT / 2 HE, length, frame). Needs `enabled`. Counts in `summary.census.bfi_recorded`/`bfi_dropped`/`bfi_bytes` (`bfi_bytes` includes the 8-byte magic: it is the file size). NDP announcements are neither written nor counted. |
 | `bfi_max_mb` | int | 0.7.0, default 1024. Size cap of `bfi.bin` in MiB (1–16384); reports past it are counted as dropped, not written. |
 
 Artefact: `frame_census.jsonl` (schema `frame-census/1`), one line per
@@ -449,6 +449,22 @@ All of it is undone at close, and on every error path.
 | `country` | string | Two capitals, required with `regulatory = "country"`. |
 | `warmup_timeout_s` | int | Default 45, 5..=300. |
 | `ftm_responder` | bool | Default `false`. `ftm_responder=1` in hostapd: answer 802.11mc FTM ranging requests. On 2026-12-02 a monad03 AX210 ranged to the monad02 access point (`iw dev wlp1s0 measurement ftm_request`, request line `<bssid> bw=80 cf=5745 cf1=5775 asap ftms_per_burst=8`): status SUCCESS, raw RTT 151,911 and 154,700 ps at 8.27 m surveyed, so uncalibrated by about 98 ns. csid does not run the initiator. |
+| `dhcp_range` | string | 0.7.0, default empty (no DHCP). `"start,end[,netmask][,lease]"`, e.g. `"10.149.0.100,10.149.0.200,255.255.255.0,10m"`. Runs `dnsmasq` on `interface` for the session, after `[link].address` is set, and stops it at close. The pool must lie inside `[link].address`'s subnet and must not contain that address. DHCP only: no DNS (`--port=0`), and an empty router and DNS option, so a client gets an address and no default route over this network (a phone keeps mobile data as its way out; not yet tested on a phone). `--quiet-dhcp`: no transaction is logged. Needs `dnsmasq` on the node, with the packaged `dnsmasq.service` disabled. |
+
+**At close** (0.6.0, 0.7.0) an access point session reads two tables before it
+stops `hostapd`:
+
+- `summary.link_stations`: every station associated at that moment, from
+  `iw dev <ap> station dump` (MAC, connected and inactive time, packets,
+  retries, failures, last and average signal, both bitrates verbatim). A
+  station that left earlier is not listed. An empty list also results when
+  `iw` fails.
+- `summary.dhcp_leases` (with `dhcp_range`): every lease dnsmasq held (MAC, IP,
+  expiry in Unix seconds, absent for an infinite lease). The client's hostname
+  is in dnsmasq's lease file and is deliberately not kept: on a phone it is
+  often the owner's name. A lease that expired before close is not listed.
+  dnsmasq's own log (errors only) is copied to `dnsmasq.log` in the session
+  root.
 
 `[radio].channel` and `[radio].width` set the access point (HT20, HT40±, 80MHz
 on 5 GHz; 160 MHz is refused). An 80 MHz HE access point on ch149 centres on
@@ -460,7 +476,7 @@ on 5 GHz; 160 MHz is refused). An 80 MHz HE access point on ch149 centres on
 
 | Key | Type | Notes |
 |---|---|---|
-| `address` | string | IPv4 CIDR put on the link interface for the session (`ap0` in `ap` mode). Removed at close. |
+| `address` | string | IPv4 CIDR put on the link interface for the session (`ap0` in `ap` mode). Removed at close. From 0.7.0 the session is refused when this subnet overlaps an address on any other interface: the link's route would shadow that interface's, and on the management interface the node would drop off the network. |
 | `peer` | string | IPv4 address of the other end. |
 | `traffic_hz` | int | UDP datagrams per second to `peer`:9, 0..=2000. Absolute-deadline pacing, missed slots skipped. The socket is bound to `address`, so the stream cannot leave through the management radio. Totals in `summary.link_traffic`. |
 | `payload_bytes` | int | Default 200, 16..=1400. |

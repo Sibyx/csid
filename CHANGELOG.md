@@ -39,7 +39,40 @@ here is measured on hardware yet; the numbers below are from unit tests.
   of 802.11bf on infrastructure that already exists: a campus access point
   that sounds its clients produces these reports in the clear, with no
   transmitter of ours on the air. The reports carry client addresses, like
-  `frame_census.jsonl` already does.
+  `frame_census.jsonl` already does. `bfi_bytes` is the file size, magic
+  included. An NDP announcement is neither written nor counted as dropped.
+- **DHCP on a managed access point: `[ap].dhcp_range`** (default empty, no
+  DHCP). `"start,end[,netmask][,lease]"`; csid runs `dnsmasq` on the access
+  point interface after `[link].address` is set, as a guarded child like
+  `hostapd`, and stops it at close. DHCP only: no DNS (`--port=0`) and an empty
+  router and DNS option, so a client gets an address and no default route over
+  the lab network; a phone keeps mobile data as its way out (unit-tested
+  argument list only; not yet tried on a phone). The pool must lie in
+  `[link].address`'s subnet and exclude that address, and only `ap` mode
+  accepts the key. Built for the open-day phone stream: a phone joins the
+  access point and streams to `collectord` on it.
+- **`summary.dhcp_leases`**: the leases dnsmasq held at close (MAC, IP, expiry).
+  No hostname is kept anywhere: dnsmasq runs with `--quiet-dhcp`, and the
+  hostname field of the lease file is dropped, because on a phone it is often
+  the owner's name. dnsmasq's error log is copied to `dnsmasq.log` in the
+  session root. Needs `dnsmasq` on the node with its packaged service disabled.
+
+### Changed
+
+- **A link subnet may not overlap another interface's.** An `ap` or `sta`
+  session refuses to start when `[link].address` overlaps an IPv4 address on
+  any other interface (`ip -o -4 addr show`, loopback excluded). The connected
+  route `ip addr` adds for the link would shadow that interface's route, and on
+  the management interface (`wlan0`, which roams between networks, so this is
+  checked per session) the node would drop off the network for the session.
+  0.5.0 and 0.6.0 put the address on without looking.
+- **`csid-sync` files link sessions under their own role.** A sidecar with
+  `capture_mode` `ap` or `sta` now ships to `role=ap` or `role=sta` in the v2
+  key; 0.5.0 and 0.6.0 put both under `role=observer`. Every other mode keeps
+  the profile rule, `inject` included: the `*-tx` and mesh injectors stay
+  under `observer`. monad-knowledge `scripts/migrate_capture_layout.py`
+  (`v2_role`, `--rekey-v2`) holds the same rule and moves sessions shipped
+  before this release.
 
 ## [0.6.0] - 2026-12-03
 

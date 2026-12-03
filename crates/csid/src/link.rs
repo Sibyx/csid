@@ -67,6 +67,108 @@ struct Traffic {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Where a running dnsmasq keeps its lease file and its log (the workdir).
+struct Dhcp {
+    leases: PathBuf,
+    log: PathBuf,
+}
+
+/// The session's copy of dnsmasq's log (errors only, `--quiet-dhcp`).
+pub const DHCP_LOG_NAME: &str = "dnsmasq.log";
+
+/// One lease dnsmasq held at close (`[ap].dhcp_range`, 0.7.0). The client's
+/// hostname is in the lease file and is deliberately dropped: on a phone it is
+/// often the owner's name.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DhcpLease {
+    pub mac: String,
+    pub ip: String,
+    /// Lease expiry, Unix seconds; `None` for an infinite lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+}
+
+/// `dnsmasq` as a DHCP-only server on `iface`: no DNS (`--port=0`), an empty
+/// router and DNS option, so a client gets an address and no default route,
+/// and `--quiet-dhcp`, so no transaction (with its hostname) is logged.
+pub fn dnsmasq_args(iface: &str, range: &str, leases: &str, pid: &str) -> Vec<String> {
+    [
+        "--keep-in-foreground",
+        "--log-facility=-",
+        "--conf-file=/dev/null",
+        "--port=0",
+        "--bind-interfaces",
+        "--except-interface=lo",
+        "--dhcp-authoritative",
+        "--quiet-dhcp",
+        "--dhcp-option=3",
+        "--dhcp-option=6",
+        "--user=root",
+        "--group=root",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([
+        format!("--interface={iface}"),
+        format!("--dhcp-range={range}"),
+        format!("--dhcp-leasefile={leases}"),
+        format!("--pid-file={pid}"),
+    ])
+    .collect()
+}
+
+/// dnsmasq's lease file: `<expiry> <mac> <ip> <hostname> <client-id>` per
+/// line. The hostname and client id are not kept.
+pub fn parse_leases(text: &str) -> Vec<DhcpLease> {
+    text.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (expiry, mac, ip) = (f.first()?, f.get(1)?, f.get(2)?);
+            let expiry: u64 = expiry.parse().ok()?;
+            Some(DhcpLease {
+                mac: mac.to_string(),
+                ip: ip.to_string(),
+                expires_unix: (expiry != 0).then_some(expiry),
+            })
+        })
+        .collect()
+}
+
+fn parse_cidr(cidr: &str) -> Option<(u32, u32)> {
+    let (ip, prefix) = cidr.split_once('/')?;
+    let ip: Ipv4Addr = ip.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok().filter(|p| *p <= 32)?;
+    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+    Some((u32::from(ip) & mask, mask))
+}
+
+/// The first `(interface, address)` in `ip -o -4 addr show` output, on an
+/// interface other than `iface` (loopback excluded), whose subnet overlaps
+/// `cidr`'s. Two subnets overlap when the wider mask maps both to one network.
+pub fn overlapping_address(ip_output: &str, iface: &str, cidr: &str) -> Option<(String, String)> {
+    let (net, mask) = parse_cidr(cidr)?;
+    for line in ip_output.lines() {
+        // `2: wlan0    inet 10.0.0.5/24 brd ... scope global wlan0`
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (Some(dev), Some(pos)) = (f.get(1), f.iter().position(|w| *w == "inet")) else {
+            continue;
+        };
+        let dev = dev.trim_end_matches(':');
+        if dev == iface || dev == "lo" {
+            continue;
+        }
+        let Some(addr) = f.get(pos + 1) else { continue };
+        let Some((onet, omask)) = parse_cidr(addr) else {
+            continue;
+        };
+        let wide = mask & omask;
+        if net & wide == onet & wide {
+            return Some((dev.to_string(), addr.to_string()));
+        }
+    }
+    None
+}
+
 /// Owns everything a session started for its link, and undoes it on drop.
 pub struct LinkGuard {
     children: Vec<(String, Child)>,
@@ -74,6 +176,7 @@ pub struct LinkGuard {
     undo: Vec<Vec<String>>,
     workdir: Option<PathBuf>,
     traffic: Option<Traffic>,
+    dhcp: Option<Dhcp>,
 }
 
 impl LinkGuard {
@@ -85,7 +188,49 @@ impl LinkGuard {
             undo: Vec::new(),
             workdir: None,
             traffic: None,
+            dhcp: None,
         }
+    }
+
+    /// Run dnsmasq on `iface` for the session (`[ap].dhcp_range`). Call after
+    /// [`LinkGuard::configure_address`]: `--bind-interfaces` binds to the
+    /// interface's address. Stopped with the guard, like `hostapd`.
+    pub fn start_dhcp(&mut self, iface: &str, range: &str) -> Result<()> {
+        let dir = self.workdir()?;
+        let leases = dir.join("dnsmasq.leases");
+        let log = dir.join(DHCP_LOG_NAME);
+        let pid = dir.join("dnsmasq.pid");
+        let args = dnsmasq_args(
+            iface,
+            range,
+            &leases.to_string_lossy(),
+            &pid.to_string_lossy(),
+        );
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut child = spawn_logged("dnsmasq", &argv, &log)?;
+        // A bad range or a busy port ends dnsmasq at once; give it the time
+        // to say so, and fail the session with its reason.
+        thread::sleep(Duration::from_millis(500));
+        if let Ok(Some(status)) = child.try_wait() {
+            anyhow::bail!("dnsmasq exited ({status}) on {iface}: {}", log_tail(&log));
+        }
+        self.children.push(("dnsmasq".to_string(), child));
+        self.dhcp = Some(Dhcp { leases, log });
+        tracing::info!(iface, range, "DHCP server started");
+        Ok(())
+    }
+
+    /// The leases held now, and dnsmasq's log copied into `session_dir`.
+    /// `None` when the session runs no DHCP server; `Some(empty)` when it ran
+    /// and no lease is held.
+    pub fn finish_dhcp(&self, session_dir: &std::path::Path) -> Option<Vec<DhcpLease>> {
+        let d = self.dhcp.as_ref()?;
+        if let Err(e) = fs::copy(&d.log, session_dir.join(DHCP_LOG_NAME)) {
+            tracing::warn!(error = %e, "copying the dnsmasq log failed");
+        }
+        Some(parse_leases(
+            &fs::read_to_string(&d.leases).unwrap_or_default(),
+        ))
     }
 
     fn undo_with(&mut self, cmd: &[&str]) {
@@ -109,9 +254,23 @@ impl LinkGuard {
     }
 
     /// Put `link.address` on `iface` for the session.
+    ///
+    /// Refused when the link's subnet overlaps an address on any other
+    /// interface: the connected route `ip addr` adds for the link would then
+    /// shadow that interface's route, and if it is the management link the
+    /// node drops off the network for the session. The management network is
+    /// whatever `wlan0` roamed to, so this is checked here, per session.
     pub fn configure_address(&mut self, iface: &str, link: &LinkConfig) -> Result<()> {
         if link.address.is_empty() {
             return Ok(());
+        }
+        let addrs = util::run_opt("ip", &["-o", "-4", "addr", "show"]).unwrap_or_default();
+        if let Some((other, cidr)) = overlapping_address(&addrs, iface, &link.address) {
+            anyhow::bail!(
+                "link.address {} overlaps {cidr} on {other}: its route would shadow {other}'s \
+                 and, on the management interface, cut the node off. Pick another subnet.",
+                link.address
+            );
         }
         util::run("ip", &["addr", "replace", &link.address, "dev", iface])
             .with_context(|| format!("putting {} on {iface}", link.address))?;
@@ -916,6 +1075,70 @@ mod tests {
         assert_eq!(channel_initiates(CHANNELS, 5260), Some(false));
         assert_eq!(channel_initiates(CHANNELS, 5885), Some(false));
         assert_eq!(channel_initiates(CHANNELS, 5500), None);
+    }
+
+    /// DHCP only: no DNS, no router, no DNS server, and no transaction log
+    /// (it would carry each phone's hostname into the session directory).
+    #[test]
+    fn dnsmasq_runs_dhcp_only_and_logs_no_transactions() {
+        let a = dnsmasq_args(
+            "ap0",
+            "10.149.0.100,10.149.0.200,255.255.255.0,10m",
+            "/run/csid/link-1/dnsmasq.leases",
+            "/run/csid/link-1/dnsmasq.pid",
+        );
+        for want in [
+            "--port=0",
+            "--dhcp-option=3",
+            "--dhcp-option=6",
+            "--quiet-dhcp",
+            "--bind-interfaces",
+            "--interface=ap0",
+            "--conf-file=/dev/null",
+            "--dhcp-range=10.149.0.100,10.149.0.200,255.255.255.0,10m",
+            "--dhcp-leasefile=/run/csid/link-1/dnsmasq.leases",
+        ] {
+            assert!(a.iter().any(|x| x == want), "missing {want}: {a:?}");
+        }
+        assert!(!a.iter().any(|x| x == "--log-dhcp"));
+    }
+
+    /// The link subnet may not shadow the management link's route.
+    #[test]
+    fn a_link_subnet_that_overlaps_another_interface_is_found() {
+        let ip = "1: lo    inet 127.0.0.1/8 scope host lo\n\
+                  3: wlan0    inet 10.149.7.23/16 brd 10.149.255.255 scope global dynamic wlan0\n\
+                  4: tailscale0    inet 100.64.0.12/32 scope global tailscale0\n\
+                  7: ap0    inet 10.149.0.1/24 scope global ap0\n";
+        assert_eq!(
+            overlapping_address(ip, "ap0", "10.149.0.1/24"),
+            Some(("wlan0".into(), "10.149.7.23/16".into())),
+            "a /16 on wlan0 contains the /24"
+        );
+        let ip_ok = "3: wlan0    inet 147.175.1.9/22 brd 147.175.3.255 scope global wlan0\n\
+                     7: ap0    inet 10.149.0.1/24 scope global ap0\n";
+        assert_eq!(overlapping_address(ip_ok, "ap0", "10.149.0.1/24"), None);
+        assert_eq!(
+            overlapping_address(ip_ok, "ap0", "147.175.0.1/16"),
+            Some(("wlan0".into(), "147.175.1.9/22".into())),
+            "a /16 link around the management /22"
+        );
+        assert_eq!(overlapping_address("", "ap0", "10.149.0.1/24"), None);
+    }
+
+    #[test]
+    fn leases_drop_the_hostname() {
+        let text = "1796300000 aa:bb:cc:dd:ee:01 10.149.0.101 Janas-iPhone 01:aa:bb:cc:dd:ee:01\n\
+                    0 aa:bb:cc:dd:ee:02 10.149.0.102 * *\n\
+                    garbage\n";
+        let l = parse_leases(text);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].mac, "aa:bb:cc:dd:ee:01");
+        assert_eq!(l[0].ip, "10.149.0.101");
+        assert_eq!(l[0].expires_unix, Some(1_796_300_000));
+        assert_eq!(l[1].expires_unix, None, "0 is dnsmasq's infinite lease");
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(!json.contains("Janas"), "{json}");
     }
 
     fn ap(phy: &str) -> ApConfig {

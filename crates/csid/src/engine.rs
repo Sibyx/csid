@@ -126,6 +126,10 @@ pub fn run_session(
             link_guard.set_tx_power(cfg.link_interface(), dbm)?;
         }
         link_guard.configure_address(cfg.link_interface(), &cfg.link)?;
+        // After the address: dnsmasq binds to the interface's address.
+        if cfg.capture.mode == "ap" && !cfg.ap.dhcp_range.is_empty() {
+            link_guard.start_dhcp(&cfg.ap.interface, &cfg.ap.dhcp_range)?;
+        }
         link_guard.start_traffic(&cfg.link)?;
     }
     let observed_cfg: ExperimentConfig;
@@ -918,6 +922,9 @@ pub fn run_session(
     // The station table exists only while the access point does.
     let link_stations =
         (cfg.capture.mode == "ap").then(|| crate::link::read_stations(&cfg.ap.interface));
+    // The leases, and dnsmasq's log into the session directory, before the
+    // guard stops dnsmasq and removes its working directory.
+    let dhcp_leases = link_guard.finish_dhcp(&dir);
     let sensing_labeler = sensing_run
         .as_ref()
         .map(crate::sensing::SensingRun::labeler);
@@ -995,6 +1002,7 @@ pub fn run_session(
         });
     }
     summary.link_stations = link_stations;
+    summary.dhcp_leases = dhcp_leases;
 
     // Sensing labels. A segmented session labelled each segment as it sealed
     // (`segment::seal_one`); an unsegmented one has one raw file, labelled
@@ -1518,6 +1526,7 @@ fn base_summary(counters: &Counters) -> SummaryMeta {
         inject: None,
         link_traffic: None,
         link_stations: None,
+        dhcp_leases: None,
         sensing: None,
         ble: None,
         timesync: None,

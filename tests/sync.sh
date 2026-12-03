@@ -12,6 +12,8 @@
 #      left exactly as it was. Until 2026-10-15 it never shipped at all.
 #   3. A directory changed within the quiet window is not shipped.
 #   4. The live session named in the status file is not shipped, root or segment.
+#  4b. A link session (capture_mode ap/sta) is filed under role=ap/sta; every
+#      other session keeps the profile rule.
 #   5. A shipped directory whose bucket copy does not match is copied again.
 #   6. A shipped directory whose bucket copy matches is not copied again.
 #   7. A shipped directory with no payload left costs no bucket call.
@@ -161,6 +163,29 @@ fi
 if copied fresh_20261015-120000 "$TMP/a.log"; then fail "recently changed directory shipped"; else pass "recently changed directory waits"; fi
 if copied live_20261015-132218 "$TMP/a.log"; then fail "live root shipped"; else pass "live root not shipped"; fi
 if copied live_20261015-132218-seg0001 "$TMP/a.log"; then fail "live segment shipped"; else pass "live session's open segment not shipped"; fi
+
+echo "test 4b: a link session is filed under its capture mode"
+# The same table as monad-knowledge tests/csi/test_v2_role_parity.py: change both.
+S="$TMP/link"; mkdir -p "$S"
+for spec in "ap:explore-lib-link-ap-149-star:ap" "sta:explore-lib-link-sta-149-star:sta" \
+            "inject:explore-lib-ref-block-tx:observer" "inject:illum-walk-48:illuminator" ":explore-lib-ref-night:observer"; do
+    IFS=: read -r mode profile want <<< "$spec"
+    d="$S/${want}_${mode:-none}_20261203-140000"
+    make_dir "$d" complete 10
+    jq --arg m "$mode" --arg p "$profile" '.experiment = $p | if $m == "" then . else .capture_mode = $m end' \
+        "$d/metadata.json" > "$d/metadata.tmp" && mv "$d/metadata.tmp" "$d/metadata.json"
+    touch_ago "$d/metadata.json" 10
+done
+run_sync "$S" "$TMP/link.log"
+for spec in "ap:ap" "sta:sta" "observer:inject" "illuminator:inject" "observer:none"; do
+    IFS=: read -r want mode <<< "$spec"
+    name="${want}_${mode}_20261203-140000"
+    if grep -q "/role=${want}/host=monadXX/run=r1/session=${name}/\$" "$S/$name/.synced" 2>/dev/null; then
+        pass "capture_mode '${mode}' files under role=${want}"
+    else
+        fail "capture_mode '${mode}' not under role=${want} ($(grep '^key=' "$S/$name/.synced" 2>/dev/null))"
+    fi
+done
 
 echo "test 5: a bucket that does not match is shipped again"
 S="$TMP/b"; mkdir -p "$S"

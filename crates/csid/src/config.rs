@@ -684,6 +684,13 @@ pub struct ApConfig {
     /// and does not run the initiator.
     #[serde(default)]
     pub ftm_responder: bool,
+    /// 0.7.0: hand out addresses on the access point for the session, with
+    /// `dnsmasq` on `interface`: `"start,end[,netmask][,lease]"`, e.g.
+    /// `"10.149.0.100,10.149.0.200,255.255.255.0,10m"`. Empty (default): no
+    /// DHCP, every station needs a static `[link].address`. No router and no
+    /// DNS are offered, so a phone keeps its mobile data as the way out.
+    #[serde(default)]
+    pub dhcp_range: String,
 }
 
 fn default_ap_interface() -> String {
@@ -711,8 +718,66 @@ impl Default for ApConfig {
             country: String::new(),
             warmup_timeout_s: default_ap_warmup_s(),
             ftm_responder: false,
+            dhcp_range: String::new(),
         }
     }
+}
+
+/// `[ap].dhcp_range` against `[link].address`: both ends of the pool inside
+/// the access point's own subnet, the access point's address outside the pool.
+pub fn validate_dhcp_range(range: &str, address: &str) -> Result<()> {
+    use std::net::Ipv4Addr;
+    let bad = |why: &str| anyhow::anyhow!("ap.dhcp_range {range:?}: {why}");
+    if !range
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ',')
+    {
+        return Err(bad("only digits, letters, dots and commas"));
+    }
+    let (ip, prefix) = address
+        .split_once('/')
+        .ok_or_else(|| bad("needs link.address (CIDR) on the access point"))?;
+    let ip: Ipv4Addr = ip.parse().map_err(|_| bad("link.address is not IPv4"))?;
+    let prefix: u32 = prefix
+        .parse()
+        .map_err(|_| bad("link.address has no prefix"))?;
+    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+    let net = u32::from(ip) & mask;
+    let fields: Vec<&str> = range.split(',').collect();
+    if !(2..=4).contains(&fields.len()) {
+        return Err(bad("must be start,end[,netmask][,lease]"));
+    }
+    let start: Ipv4Addr = fields[0].parse().map_err(|_| bad("start is not IPv4"))?;
+    let end: Ipv4Addr = fields[1].parse().map_err(|_| bad("end is not IPv4"))?;
+    let (s, e) = (u32::from(start), u32::from(end));
+    if e < s {
+        return Err(bad("end is below start"));
+    }
+    if s & mask != net || e & mask != net {
+        return Err(bad(&format!("the pool must lie inside {address}")));
+    }
+    if (s..=e).contains(&u32::from(ip)) {
+        return Err(bad(&format!(
+            "the pool contains the access point's own address {ip}"
+        )));
+    }
+    if let Some(m) = fields.get(2) {
+        let m: Ipv4Addr = m.parse().map_err(|_| bad("netmask is not IPv4"))?;
+        if u32::from(m) != mask {
+            return Err(bad(&format!("netmask {m} disagrees with /{prefix}")));
+        }
+    }
+    if let Some(l) = fields.get(3) {
+        let digits = l.trim_end_matches(['s', 'm', 'h', 'd']);
+        let ok = *l == "infinite"
+            || (!digits.is_empty()
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && l.len() - digits.len() <= 1);
+        if !ok {
+            return Err(bad("lease must be a number with s/m/h/d, or infinite"));
+        }
+    }
+    Ok(())
 }
 
 /// The IP side of an associated capture (`sta` or `ap`): an address on the
@@ -1877,6 +1942,11 @@ impl ExperimentConfig {
             }
             if mode == "ap" {
                 self.ap.validate(&self.radio.interface)?;
+                if !self.ap.dhcp_range.is_empty() {
+                    validate_dhcp_range(&self.ap.dhcp_range, &self.link.address)?;
+                }
+            } else if !self.ap.dhcp_range.is_empty() {
+                anyhow::bail!("ap.dhcp_range needs capture.mode = \"ap\"");
             }
             self.link.validate()?;
             self.sensing.validate(&self.link)?;
@@ -2607,6 +2677,40 @@ tx_power_dbm = 13
         let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
         cfg.ap.country = "sk".into();
         assert!(cfg.validate().is_err(), "a country is two capitals");
+    }
+
+    /// The pool lies in the access point's subnet, the access point outside it.
+    #[test]
+    fn a_dhcp_range_is_checked_against_the_link_address() {
+        let ok = |r: &str| {
+            let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+            cfg.ap.dhcp_range = r.into();
+            cfg.validate()
+        };
+        ok("192.168.77.100,192.168.77.200,255.255.255.0,10m").unwrap();
+        ok("192.168.77.100,192.168.77.200").unwrap();
+        ok("192.168.77.100,192.168.77.200,255.255.255.0,infinite").unwrap();
+        for (bad, why) in [
+            ("192.168.78.100,192.168.78.200", "inside"),
+            ("192.168.77.1,192.168.77.200", "own address"),
+            ("192.168.77.200,192.168.77.100", "below start"),
+            ("192.168.77.100,192.168.77.200,255.255.0.0", "disagrees"),
+            ("192.168.77.100,192.168.77.200,255.255.255.0,10x", "lease"),
+            ("192.168.77.100", "start,end"),
+            ("192.168.77.100,192.168.77.200 --port=53", "only digits"),
+        ] {
+            let e = ok(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        cfg.ap.dhcp_range = "192.168.77.100,192.168.77.200".into();
+        cfg.link.address = String::new();
+        cfg.link.traffic_hz = 0;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("link.address"));
     }
 
     /// A passphrase never reaches the sidecar, which serialises the config.

@@ -523,16 +523,17 @@ impl BfiLog {
         sounding: Sounding,
         frame: &[u8],
     ) -> std::io::Result<()> {
-        let size = 13 + frame.len() as u64;
-        if self.bytes + size > self.cap {
-            self.dropped += 1;
-            return Ok(());
-        }
+        // An NDP announcement is never a record, so it is never "dropped" either.
         let code: u8 = match sounding {
             Sounding::VhtBfi => 1,
             Sounding::HeBfi => 2,
             Sounding::Ndpa => return Ok(()),
         };
+        let size = 13 + frame.len() as u64;
+        if self.bytes + size > self.cap {
+            self.dropped += 1;
+            return Ok(());
+        }
         self.writer.write_all(&kernel_ns.to_le_bytes())?;
         self.writer.write_all(&[code])?;
         self.writer.write_all(&(frame.len() as u32).to_le_bytes())?;
@@ -971,7 +972,13 @@ mod tests {
         let mut capped = BfiLog::create(&dir, 1).unwrap();
         capped.record(1, Sounding::VhtBfi, &big).unwrap();
         capped.record(2, Sounding::VhtBfi, &big).unwrap();
-        assert_eq!(capped.finish().unwrap().0..=1, 1..=1);
+        capped.record(3, Sounding::Ndpa, &big).unwrap();
+        let (recorded, dropped, _) = capped.finish().unwrap();
+        assert_eq!(
+            (recorded, dropped),
+            (1, 1),
+            "an NDPA past the cap is not a drop"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

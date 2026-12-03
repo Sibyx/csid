@@ -187,11 +187,24 @@ v2_key() {
     [[ -n "$run" ]] || run="unassigned"
 
     # From THIS session's sidecar. Never from the environment — see above.
+    # A link session (csid 0.5.0 `capture.mode` "ap" or "sta") is filed under
+    # its own mode: the access point and the station are not observers, and
+    # under the profile rule both were. Every other mode keeps the profile
+    # rule, on purpose: `inject` is NOT mapped to illuminator, because the
+    # `*-tx` and `explore-mesh-48-*` injectors have always been filed as
+    # observers and a mapping would split their arms across two trees.
+    # scripts/migrate_capture_layout.py:v2_role is the same rule.
     role="$(jq -r '.role // empty' "$meta")"
     if [[ -z "$role" ]]; then
-        case "$profile" in
-            illum*) role="illuminator" ;;
-            *)      role="observer" ;;
+        case "$(jq -r '.capture_mode // empty' "$meta")" in
+            ap)  role="ap" ;;
+            sta) role="sta" ;;
+            *)
+                case "$profile" in
+                    illum*) role="illuminator" ;;
+                    *)      role="observer" ;;
+                esac
+                ;;
         esac
     fi
 

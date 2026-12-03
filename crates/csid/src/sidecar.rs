@@ -348,6 +348,10 @@ pub struct SummaryMeta {
     /// listed; its frames are still in the capture under its address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_stations: Option<Vec<crate::link::StationInfo>>,
+    /// Access point with `[ap].dhcp_range` (0.7.0): the leases dnsmasq held at
+    /// close. A lease that expired earlier is not listed. No hostname is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_leases: Option<Vec<crate::link::DhcpLease>>,
     /// 802.11bf-shaped sensing: setup, datagram counts and the label join —
     /// present only when `[sensing].enabled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
