@@ -335,6 +335,11 @@ pub struct SummaryMeta {
     /// Paced link stream totals — present only when `[link].traffic_hz > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_traffic: Option<LinkTrafficSummary>,
+    /// Access point (0.6.0): every station associated at close, from
+    /// `iw dev <ap> station dump`. A station that left before the close is not
+    /// listed; its frames are still in the capture under its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_stations: Option<Vec<crate::link::StationInfo>>,
     /// 802.11bf-shaped sensing: setup, datagram counts and the label join —
     /// present only when `[sensing].enabled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

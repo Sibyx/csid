@@ -16,6 +16,45 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
+No sidecar field changes meaning and no schema identifier bumps. Every new
+profile key and sidecar field has a serde default, and a 0.5.0 profile parses
+unchanged. One behaviour changes by default: an **initiator with
+`exchange = "both"` now gives up on a silent responder after 10 s** and asks for
+a new setup, where 0.5.0 sent instances until the session ended
+(`responder_lost_s = 0` keeps the old behaviour). None of this is measured on
+hardware yet; every number below is from unit tests.
+
+### Added
+
+- **Several stations per access point: `[sensing].multi_peer`** (responder
+  only). The responder answers a setup from any station on the link, keeps one
+  setup per station (setup ID, exchange, agreed rate, keyed by the station's
+  address), answers each on its own address, and labels each station's CSI
+  records against that station's own datagrams. The sidecar gains
+  `summary.sensing.peers` (address, MAC, setup, rate, datagrams received, the
+  station's own join) and the container's `sensing_labels` names every labelled
+  station in `peers` instead of `peer_mac`. A unit test with two stations whose
+  datagrams interleave 5 ms apart labels all 12 records to the right station.
+- **The ledger names each line's peer.** `sensing.csv` gains a trailing
+  `peer_ip` column (`LEDGER_HEADER`). A 0.5.0 ledger without it still reads, as
+  one peer.
+- **A responder that leaves: `[sensing].responder_lost_s`** (initiator, default
+  10, 0 = never). With `exchange = "both"`, no SR2SI for that long stops the
+  instances, takes a new setup ID and repeats the setup request until a
+  responder answers, with no deadline (a rotated or rebooted access point can
+  come back). `summary.sensing.resetups` counts it. This closes the 0.5.0 open
+  defect that an initiator kept sending after its responder had left.
+- **The access point's station table: `summary.link_stations`** (`capture.mode
+  = "ap"`). Read from `iw dev <ap> station dump` at close, before the access
+  point is torn down: MAC, connected time, inactive time, packets, retries,
+  failures, last and average signal, both bitrates in the driver's wording. A
+  station that left earlier is not listed.
+- **`csid validate --all`**: every `*.toml` in the experiments directory, one
+  line each, exit non-zero naming each failure. One process for the catalogue,
+  where a deploy started csid once per profile.
+
 ## [0.5.0] - 2026-12-02
 
 No sidecar field changes meaning and no schema identifier bumps. The new sidecar

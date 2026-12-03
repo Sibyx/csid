@@ -125,10 +125,17 @@ enum Command {
     },
     /// Validate a configuration without capturing.
     Validate {
-        experiment: String,
+        /// The experiment to validate. Omit it with `--all`.
+        #[arg(required_unless_present = "all")]
+        experiment: Option<String>,
         /// Also probe the hardware (interface presence, debugfs knobs).
         #[arg(long)]
         probe: bool,
+        /// Validate every `*.toml` in the experiments directory, print one line
+        /// per profile and exit non-zero if any fails (0.6.0). One process for
+        /// the whole catalogue: the deploy no longer starts csid once per profile.
+        #[arg(long, conflicts_with = "experiment")]
+        all: bool,
     },
     /// Parse-check the node-global configuration file and exit.
     ///
@@ -601,9 +608,15 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 stop_flag(),
             )
         }
-        Command::Validate { experiment, probe } => {
-            commands::validate(experiment, &cli.experiments, *probe)
-        }
+        Command::Validate {
+            experiment,
+            probe,
+            all,
+        } => match (experiment, all) {
+            (_, true) => commands::validate_all(&cli.experiments),
+            (Some(e), false) => commands::validate(e, &cli.experiments, *probe),
+            (None, false) => anyhow::bail!("name an experiment or pass --all"),
+        },
         Command::CheckConfig => {
             let global = GlobalConfig::load(&cli.config)?;
             println!(

@@ -652,6 +652,85 @@ pub fn bring_up_ap(cfg: &ExperimentConfig, driver: &DriverConfig) -> Result<Link
     Ok(guard)
 }
 
+/// One associated station, from `iw dev <ap> station dump` (0.6.0).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StationInfo {
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_packets: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_packets: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_retries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_failed: Option<u64>,
+    /// Last frame's signal, dBm (the first number of the `signal:` line).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_dbm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_avg_dbm: Option<i32>,
+    /// The driver's own wording, e.g. `1200.9 MBit/s 80MHz HE-MCS 11 HE-NSS 2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bitrate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bitrate: Option<String>,
+}
+
+/// Parse `iw dev <iface> station dump`. Unknown lines are ignored, so a newer
+/// `iw` with more fields still parses.
+pub fn parse_station_dump(text: &str) -> Vec<StationInfo> {
+    let mut out: Vec<StationInfo> = Vec::new();
+    let first_num = |v: &str| {
+        v.split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<i64>().ok())
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Station ") {
+            out.push(StationInfo {
+                mac: rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                ..StationInfo::default()
+            });
+            continue;
+        }
+        let Some(st) = out.last_mut() else { continue };
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let u = || first_num(value).and_then(|n| u64::try_from(n).ok());
+        match key.trim() {
+            "connected time" => st.connected_s = u(),
+            "inactive time" => st.inactive_ms = u(),
+            "rx packets" => st.rx_packets = u(),
+            "tx packets" => st.tx_packets = u(),
+            "tx retries" => st.tx_retries = u(),
+            "tx failed" => st.tx_failed = u(),
+            "signal" => st.signal_dbm = first_num(value).map(|n| n as i32),
+            "signal avg" => st.signal_avg_dbm = first_num(value).map(|n| n as i32),
+            "tx bitrate" => st.tx_bitrate = Some(value.to_string()),
+            "rx bitrate" => st.rx_bitrate = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The stations of the access point on `iface`, empty when `iw` fails.
+pub fn read_stations(iface: &str) -> Vec<StationInfo> {
+    util::run_opt("iw", &["dev", iface, "station", "dump"])
+        .map(|t| parse_station_dump(&t))
+        .unwrap_or_default()
+}
+
 /// `Power save: on` / `off` from `iw dev <iface> get power_save`.
 pub fn parse_power_save(text: &str) -> Option<&'static str> {
     match text.trim().strip_prefix("Power save:")?.trim() {
@@ -925,6 +1004,35 @@ phy#0\ncountry 99: DFS-UNSET\n\t(2402 - 2482 @ 40), (6, 20), (N/A)\n";
         a.ftm_responder = true;
         let on = hostapd_config(&a, Band::Ghz5, 149, WidthCfg::W80).unwrap();
         assert!(on.lines().any(|l| l == "ftm_responder=1"));
+    }
+
+    #[test]
+    fn the_station_dump_is_read_per_station() {
+        let text = "Station 24:eb:16:e3:6a:39 (on ap0)\n\
+\tinactive time:\t40 ms\n\
+\trx packets:\t2146\n\
+\ttx packets:\t2015\n\
+\ttx retries:\t3\n\
+\ttx failed:\t0\n\
+\tsignal:  \t-80 [-82, -84] dBm\n\
+\tsignal avg:\t-79 [-81, -83] dBm\n\
+\ttx bitrate:\t1200.9 MBit/s 80MHz HE-MCS 11 HE-NSS 2 HE-GI 0 HE-DCM 0\n\
+\trx bitrate:\t72.0 MBit/s 20MHz HE-MCS 4 HE-NSS 1\n\
+\tconnected time:\t300 seconds\n\
+Station 02:00:00:00:00:01 (on ap0)\n\
+\tsignal:  \t-60 dBm\n\
+\tnew field:\tsomething\n";
+        let s = parse_station_dump(text);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].mac, "24:eb:16:e3:6a:39");
+        assert_eq!(s[0].rx_packets, Some(2146));
+        assert_eq!(s[0].signal_dbm, Some(-80));
+        assert_eq!(s[0].signal_avg_dbm, Some(-79));
+        assert_eq!(s[0].connected_s, Some(300));
+        assert!(s[0].tx_bitrate.as_deref().unwrap().contains("HE-MCS 11"));
+        assert_eq!(s[1].signal_dbm, Some(-60));
+        assert_eq!(s[1].rx_packets, None);
+        assert!(parse_station_dump("command failed: No such device").is_empty());
     }
 
     #[test]

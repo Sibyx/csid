@@ -37,6 +37,22 @@
 //! The join runs on the monotonic clock because the fleet has no RTC and
 //! `chrony` steps the wall clock mid-session. The record's own header clock
 //! (`mono_us`) is not that clock on a link: see [`WallMap`].
+//!
+//! # Several stations (0.6.0)
+//!
+//! With `[sensing].multi_peer = true` a responder (normally the access point)
+//! answers a setup from any station on the link, keeps one setup per station
+//! ([`PeerState`], keyed by the station's address), answers each on its own
+//! address, and labels each station's records against that station's own
+//! datagrams. The ledger names the peer of every line (`peer_ip`), so the join
+//! never gives one station's record another station's instance.
+//!
+//! # A responder that leaves (0.6.0)
+//!
+//! An initiator with `exchange = "both"` hears an SR2SI for every instance it
+//! sends. After `[sensing].responder_lost_s` without one it stops sending
+//! instances, takes a new setup ID and repeats its setup request until a
+//! responder answers. 0.5.0 kept sending instances into a link nobody answered.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -64,6 +80,10 @@ pub const HEADER_LEN: usize = 32;
 
 /// Ledger file in the session root.
 pub const LEDGER_NAME: &str = "sensing.csv";
+/// The ledger's header. `peer_ip` (0.6.0) is the other end of the line's
+/// datagram; a 0.5.0 ledger has no such column and reads as one peer.
+pub const LEDGER_HEADER: &str =
+    "event,kind,setup_id,instance_id,mono_ns,unix_ns,peer_tx_unix_ns,aux,peer_ip";
 /// Label file in the session root.
 pub const LABELS_NAME: &str = "sensing-labels.csv";
 
@@ -276,9 +296,32 @@ impl Counts {
     }
 }
 
+/// One station's setup, as a multi-peer responder holds it.
+#[derive(Debug, Clone, Default)]
+struct PeerState {
+    setup_id: u16,
+    exchange: u8,
+    rate_hz: u32,
+    terminated: bool,
+    /// Datagrams received from this station.
+    received: u64,
+    /// The station's transmitter address, cached once the neighbour table has it.
+    mac: Option<[u8; 6]>,
+}
+
 struct Shared {
     sock: UdpSocket,
     peer: SocketAddrV4,
+    /// Responder only: answer every station (see the module docs).
+    multi_peer: bool,
+    /// Multi-peer responder: one setup per station address.
+    peers: Mutex<BTreeMap<Ipv4Addr, PeerState>>,
+    /// Initiator: host monotonic ns of the last SR2SI (0 = none yet).
+    last_sr2si_ns: AtomicU64,
+    /// Initiator: setups repeated after the responder was taken as gone.
+    resetups: AtomicU64,
+    /// Initiator: `[sensing].responder_lost_s`, 0 = never give up on a responder.
+    responder_lost: Duration,
     ledger: Mutex<BufWriter<File>>,
     counts: Counts,
     setup_state: AtomicU8,
@@ -317,11 +360,11 @@ impl Shared {
         *c
     }
 
-    fn log(&self, event: &str, h: &Header, mono: u64, unix: u64, peer_tx: u64) {
+    fn log(&self, event: &str, h: &Header, mono: u64, unix: u64, peer_tx: u64, peer: Ipv4Addr) {
         let mut w = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writeln!(
             w,
-            "{event},{},{},{},{mono},{unix},{peer_tx},{}",
+            "{event},{},{},{},{mono},{unix},{peer_tx},{},{peer}",
             h.kind.name(),
             h.setup_id,
             h.instance_id,
@@ -330,20 +373,36 @@ impl Shared {
     }
 
     fn send(&self, h: Header) {
+        self.send_to(h, self.peer);
+    }
+
+    fn send_to(&self, h: Header, to: SocketAddrV4) {
         let mut buf = vec![0u8; self.payload_bytes.max(HEADER_LEN)];
         let h = Header {
             tx_unix_ns: util::now_unix_ns(),
             ..h
         };
         h.encode_into(&mut buf);
-        let ok = self.sock.send_to(&buf, self.peer).is_ok();
+        let ok = self.sock.send_to(&buf, to).is_ok();
         let mono = mono_ns();
         if ok {
             self.counts.sent[h.kind as usize].fetch_add(1, Ordering::Relaxed);
-            self.log("tx", &h, mono, h.tx_unix_ns, 0);
+            self.log("tx", &h, mono, h.tx_unix_ns, 0, *to.ip());
         } else {
-            self.log("tx_error", &h, mono, h.tx_unix_ns, 0);
+            self.log("tx_error", &h, mono, h.tx_unix_ns, 0, *to.ip());
         }
+    }
+
+    /// Multi-peer responder: the stations that set up, with their MAC resolved
+    /// once (the neighbour table can lose an entry at teardown).
+    fn resolved_peers(&self) -> Vec<(Ipv4Addr, PeerState)> {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for (ip, p) in peers.iter_mut() {
+            if p.mac.is_none() {
+                p.mac = neighbour_mac(ip, &self.link_iface);
+            }
+        }
+        peers.iter().map(|(ip, p)| (*ip, p.clone())).collect()
     }
 }
 
@@ -365,6 +424,8 @@ pub struct SensingOutcome {
     pub sent: BTreeMap<String, u64>,
     pub received: BTreeMap<String, u64>,
     pub ledger_path: PathBuf,
+    /// Initiator: setups repeated after a lost responder (0.6.0).
+    pub resetups: u64,
 }
 
 /// Start a sensing setup on the link. The link address must already be up.
@@ -391,16 +452,18 @@ pub fn start(
         File::create(&ledger_path)
             .with_context(|| format!("creating {}", ledger_path.display()))?,
     );
-    writeln!(
-        w,
-        "event,kind,setup_id,instance_id,mono_ns,unix_ns,peer_tx_unix_ns,aux"
-    )?;
+    writeln!(w, "{LEDGER_HEADER}")?;
 
     let initiator = cfg.role == "initiator";
     let exchange = Exchange::parse(&cfg.exchange).unwrap_or(Exchange::Both);
     let shared = Arc::new(Shared {
         sock,
         peer: SocketAddrV4::new(peer_ip, cfg.port),
+        multi_peer: cfg.multi_peer && !initiator,
+        peers: Mutex::new(BTreeMap::new()),
+        last_sr2si_ns: AtomicU64::new(0),
+        resetups: AtomicU64::new(0),
+        responder_lost: Duration::from_secs(cfg.responder_lost_s),
         ledger: Mutex::new(w),
         counts: Counts::default(),
         setup_state: AtomicU8::new(SETUP_NONE),
@@ -456,10 +519,16 @@ pub fn start(
     Ok(SensingRun { shared, threads })
 }
 
-fn initiator_loop(s: Arc<Shared>, setup_id: u16, params: SetupParams, timeout: Duration) {
-    // Setup: repeat the request until the responder accepts. The responder may
-    // open its session after this one, so the request is not sent once.
-    let deadline = Instant::now() + timeout;
+/// Repeat the setup request until a responder accepts. `deadline` bounds the
+/// first setup only; a setup repeated after a lost responder waits for the
+/// session's end, because the responder may come back (a rotated access point,
+/// a rebooted node). Returns false when the run stopped or timed out.
+fn request_setup(
+    s: &Shared,
+    setup_id: u16,
+    params: SetupParams,
+    deadline: Option<Instant>,
+) -> bool {
     let request = Header {
         kind: Kind::SetupRequest,
         setup_id,
@@ -469,15 +538,15 @@ fn initiator_loop(s: Arc<Shared>, setup_id: u16, params: SetupParams, timeout: D
     };
     while s.setup_state.load(Ordering::Relaxed) != SETUP_ACCEPTED {
         if s.stop.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             s.setup_state.store(SETUP_TIMEOUT, Ordering::Relaxed);
             tracing::warn!(
                 setup_id,
                 "sensing setup not accepted within the timeout: no measurement instances"
             );
-            return;
+            return false;
         }
         s.send(request);
         let wait_until = Instant::now() + Duration::from_millis(500);
@@ -486,37 +555,92 @@ fn initiator_loop(s: Arc<Shared>, setup_id: u16, params: SetupParams, timeout: D
             thread::sleep(Duration::from_millis(10));
         }
     }
-    tracing::info!(
-        setup_id,
-        rate_hz = params.rate_hz,
-        exchange = params.exchange.name(),
-        "sensing setup accepted"
-    );
+    true
+}
 
-    // Measurement instances: absolute-deadline pacing, a missed slot skipped,
-    // never sent late (the injector's rule).
-    let period = Duration::from_nanos(1_000_000_000 / u64::from(params.rate_hz.max(1)));
-    let start = Instant::now();
-    let mut slot: u64 = 0;
-    while !s.stop.load(Ordering::Relaxed) {
-        let due = start + period.mul_f64(slot as f64);
-        let now = Instant::now();
-        if due > now {
-            thread::sleep((due - now).min(Duration::from_millis(100)));
-            continue;
+/// Whether an initiator should take its responder as gone: instances have run
+/// for longer than `lost`, and the last SR2SI (or the start of the instances,
+/// if none came) is older than `lost`. `lost` of zero never gives up.
+pub fn responder_lost(
+    now_ns: u64,
+    instances_since_ns: u64,
+    last_sr2si_ns: u64,
+    lost: Duration,
+) -> bool {
+    if lost.is_zero() {
+        return false;
+    }
+    let reference = last_sr2si_ns.max(instances_since_ns);
+    now_ns.saturating_sub(reference) > lost.as_nanos() as u64
+}
+
+fn initiator_loop(s: Arc<Shared>, first_setup_id: u16, params: SetupParams, timeout: Duration) {
+    // Setup: repeat the request until the responder accepts. The responder may
+    // open its session after this one, so the request is not sent once.
+    let mut setup_id = first_setup_id;
+    let mut deadline = Some(Instant::now() + timeout);
+    let watch_responder = params.exchange == Exchange::Both;
+    'setup: loop {
+        if !request_setup(&s, setup_id, params, deadline) {
+            return;
         }
-        if now - due > period {
-            slot += ((now - due).as_nanos() / period.as_nanos().max(1)) as u64;
-            continue;
-        }
-        s.send(Header {
-            kind: Kind::Si2Sr,
+        tracing::info!(
             setup_id,
-            instance_id: slot + 1,
-            tx_unix_ns: 0,
-            aux: 0,
-        });
-        slot += 1;
+            rate_hz = params.rate_hz,
+            exchange = params.exchange.name(),
+            "sensing setup accepted"
+        );
+
+        // Measurement instances: absolute-deadline pacing, a missed slot
+        // skipped, never sent late (the injector's rule).
+        let period = Duration::from_nanos(1_000_000_000 / u64::from(params.rate_hz.max(1)));
+        let start = Instant::now();
+        let instances_since = mono_ns();
+        let mut slot: u64 = 0;
+        while !s.stop.load(Ordering::Relaxed) {
+            if watch_responder
+                && responder_lost(
+                    mono_ns(),
+                    instances_since,
+                    s.last_sr2si_ns.load(Ordering::Relaxed),
+                    s.responder_lost,
+                )
+            {
+                // A new measurement setup, as the standard would start one:
+                // a new ID, so no record joins across the gap.
+                let resetups = s.resetups.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    setup_id,
+                    lost_s = s.responder_lost.as_secs(),
+                    resetups,
+                    "no SR2SI from the responder: instances stopped, the setup is requested again"
+                );
+                setup_id = setup_id.wrapping_add(1).max(1);
+                s.setup_id.store(setup_id, Ordering::Relaxed);
+                s.setup_state.store(SETUP_NONE, Ordering::Relaxed);
+                deadline = None;
+                continue 'setup;
+            }
+            let due = start + period.mul_f64(slot as f64);
+            let now = Instant::now();
+            if due > now {
+                thread::sleep((due - now).min(Duration::from_millis(100)));
+                continue;
+            }
+            if now - due > period {
+                slot += ((now - due).as_nanos() / period.as_nanos().max(1)) as u64;
+                continue;
+            }
+            s.send(Header {
+                kind: Kind::Si2Sr,
+                setup_id,
+                instance_id: slot + 1,
+                tx_unix_ns: 0,
+                aux: 0,
+            });
+            slot += 1;
+        }
+        break;
     }
     // Termination, repeated: one lost datagram must not leave the responder
     // believing the setup still runs.
@@ -541,18 +665,28 @@ fn rx_loop(s: Arc<Shared>, initiator: bool, peer_ip: Ipv4Addr) {
         };
         let mono = mono_ns();
         let unix = util::now_unix_ns();
-        if from.ip() != std::net::IpAddr::V4(peer_ip) {
+        let std::net::SocketAddr::V4(from) = from else {
+            continue;
+        };
+        if !s.multi_peer && *from.ip() != peer_ip {
             continue;
         }
         let Some(h) = Header::decode(&buf[..n]) else {
             continue;
         };
         s.counts.received[h.kind as usize].fetch_add(1, Ordering::Relaxed);
-        s.log("rx", &h, mono, unix, h.tx_unix_ns);
+        s.log("rx", &h, mono, unix, h.tx_unix_ns, *from.ip());
         if initiator {
             if h.kind == Kind::SetupResponse && h.setup_id == s.setup_id.load(Ordering::Relaxed) {
                 s.setup_state.store(SETUP_ACCEPTED, Ordering::Relaxed);
             }
+            if h.kind == Kind::Sr2Si && h.setup_id == s.setup_id.load(Ordering::Relaxed) {
+                s.last_sr2si_ns.store(mono, Ordering::Relaxed);
+            }
+            continue;
+        }
+        if s.multi_peer {
+            respond_multi(&s, &h, from, mono);
             continue;
         }
         match h.kind {
@@ -621,6 +755,73 @@ fn rx_loop(s: Arc<Shared>, initiator: bool, peer_ip: Ipv4Addr) {
     }
 }
 
+/// A multi-peer responder's answer to one datagram from station `from`.
+fn respond_multi(s: &Shared, h: &Header, from: SocketAddrV4, rx_mono: u64) {
+    let ip = *from.ip();
+    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    let p = peers.entry(ip).or_default();
+    p.received += 1;
+    match h.kind {
+        Kind::SetupRequest => {
+            let Some(params) = SetupParams::from_aux(h.aux) else {
+                return;
+            };
+            let fresh = p.setup_id != h.setup_id;
+            p.setup_id = h.setup_id;
+            p.exchange = params.exchange.code();
+            p.rate_hz = params.rate_hz;
+            p.terminated = false;
+            drop(peers);
+            if fresh {
+                tracing::info!(
+                    station = %ip,
+                    setup_id = h.setup_id,
+                    rate_hz = params.rate_hz,
+                    exchange = params.exchange.name(),
+                    "sensing setup accepted (multi-peer responder)"
+                );
+            }
+            // The session-level fields name the latest setup, for the logs; the
+            // per-station state is what the labels use.
+            s.setup_id.store(h.setup_id, Ordering::Relaxed);
+            s.setup_state.store(SETUP_ACCEPTED, Ordering::Relaxed);
+            s.send_to(
+                Header {
+                    kind: Kind::SetupResponse,
+                    setup_id: h.setup_id,
+                    instance_id: 0,
+                    tx_unix_ns: 0,
+                    aux: h.aux,
+                },
+                from,
+            );
+        }
+        Kind::Si2Sr => {
+            if h.setup_id != p.setup_id || Exchange::from_code(p.exchange) != Some(Exchange::Both) {
+                return;
+            }
+            drop(peers);
+            s.send_to(
+                Header {
+                    kind: Kind::Sr2Si,
+                    setup_id: h.setup_id,
+                    instance_id: h.instance_id,
+                    tx_unix_ns: 0,
+                    aux: mono_ns().saturating_sub(rx_mono),
+                },
+                from,
+            );
+        }
+        Kind::Termination => {
+            if h.setup_id == p.setup_id && !p.terminated {
+                p.terminated = true;
+                tracing::info!(station = %ip, setup_id = h.setup_id, "sensing setup terminated by the station");
+            }
+        }
+        Kind::SetupResponse | Kind::Sr2Si => {}
+    }
+}
+
 impl SensingRun {
     /// The handle the segment sealer and the close-time export label with.
     pub fn labeler(&self) -> Labeler {
@@ -660,6 +861,7 @@ impl SensingRun {
             sent: Counts::map(&s.counts.sent),
             received: Counts::map(&s.counts.received),
             ledger_path: self.shared.ledger_path.clone(),
+            resetups: s.resetups.load(Ordering::Relaxed),
         }
     }
 }
@@ -697,6 +899,8 @@ pub struct RxEvent {
     pub unix_ns: u64,
     /// The sender's wall clock at send, from the datagram header.
     pub peer_tx_unix_ns: u64,
+    /// The datagram's sender (0.6.0 ledgers; `None` on a 0.5.0 ledger).
+    pub peer_ip: Option<Ipv4Addr>,
 }
 
 /// Host wall clock → host CLOCK_MONOTONIC, from the ledger's own pairs.
@@ -804,6 +1008,7 @@ pub fn read_ledger_window(
             instance_id,
             unix_ns: unix,
             peer_tx_unix_ns: peer_tx,
+            peer_ip: f.get(8).and_then(|v| v.parse().ok()),
         });
     }
     events.sort_by_key(|e| e.mono_ns);
@@ -1031,6 +1236,33 @@ pub struct SensingSummary {
     /// Raw files whose container was written without labels (`join_error`).
     #[serde(default)]
     pub files_failed: u64,
+    /// Initiator: setups repeated after the responder was taken as gone (0.6.0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resetups: u64,
+    /// Multi-peer responder (0.6.0): one block per station that set up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerSummary>,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// One station of a multi-peer responder, in `summary.sensing.peers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerSummary {
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    pub setup_id: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<String>,
+    pub rate_hz: u32,
+    pub terminated: bool,
+    /// Datagrams received from this station.
+    pub received: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<JoinStats>,
 }
 
 /// One record of a raw file from the peer: its index and its clocks.
@@ -1060,23 +1292,44 @@ fn for_each_raw_record(
     Ok(())
 }
 
-/// The peer's records in one raw file. `None` in `mono_us` is this node's
-/// own frame looped back, never the peer's, so those are left out.
-fn raw_peer_records(raw: &Path, width: csiq::Width, peer: [u8; 6]) -> Result<Vec<RawPeer>> {
-    let mut out = Vec::new();
+/// The records of each peer in one raw file, in one pass. `None` in `mono_us`
+/// is this node's own frame looped back, never a peer's, so those are left out.
+fn raw_records_by_mac(
+    raw: &Path,
+    width: csiq::Width,
+    peers: &[[u8; 6]],
+) -> Result<HashMap<[u8; 6], Vec<RawPeer>>> {
+    let mut out: HashMap<[u8; 6], Vec<RawPeer>> = peers.iter().map(|m| (*m, Vec::new())).collect();
     for_each_raw_record(raw, width, |index, rec| {
-        if rec.src_mac == peer {
-            if let Some(mono_us) = rec.mono_us {
-                out.push(RawPeer {
-                    index,
-                    mono_us,
-                    unix_ts_ns: rec.unix_ts_ns,
-                    ntone: rec.ntone,
-                });
-            }
+        if let (Some(v), Some(mono_us)) = (out.get_mut(&rec.src_mac), rec.mono_us) {
+            v.push(RawPeer {
+                index,
+                mono_us,
+                unix_ts_ns: rec.unix_ts_ns,
+                ntone: rec.ntone,
+            });
         }
     })?;
     Ok(out)
+}
+
+/// Add one join's counts to a running total (the quantiles are not summed).
+fn accumulate(t: &mut JoinStats, s: &JoinStats) {
+    t.window_us = s.window_us;
+    t.peer_records += s.peer_records;
+    t.labelled += s.labelled;
+    t.duplicate += s.duplicate;
+    t.unlabelled += s.unlabelled;
+    t.events_without_record += s.events_without_record;
+    for (dst, src) in [
+        (&mut t.labelled_by_tones, &s.labelled_by_tones),
+        (&mut t.unlabelled_by_tones, &s.unlabelled_by_tones),
+        (&mut t.duplicate_by_tones, &s.duplicate_by_tones),
+    ] {
+        for (k, v) in src {
+            *dst.entry(k.clone()).or_default() += v;
+        }
+    }
 }
 
 /// Ledger lines this far outside a raw file's record span still join: a
@@ -1110,22 +1363,7 @@ const RESERVOIR_MAX: usize = 100_000;
 impl Totals {
     fn add(&mut self, s: &JoinStats, offsets_ns: &[i64]) {
         self.files += 1;
-        let t = &mut self.stats;
-        t.window_us = s.window_us;
-        t.peer_records += s.peer_records;
-        t.labelled += s.labelled;
-        t.duplicate += s.duplicate;
-        t.unlabelled += s.unlabelled;
-        t.events_without_record += s.events_without_record;
-        for (dst, src) in [
-            (&mut t.labelled_by_tones, &s.labelled_by_tones),
-            (&mut t.unlabelled_by_tones, &s.unlabelled_by_tones),
-            (&mut t.duplicate_by_tones, &s.duplicate_by_tones),
-        ] {
-            for (k, v) in src {
-                *dst.entry(k.clone()).or_default() += v;
-            }
-        }
+        accumulate(&mut self.stats, s);
         if self.stride == 0 {
             self.stride = 1;
         }
@@ -1163,6 +1401,8 @@ struct LabelState {
     cursor: u64,
     csv: Option<BufWriter<File>>,
     totals: Totals,
+    /// Multi-peer responder: the totals of each station, by its MAC.
+    peer_totals: BTreeMap<String, Totals>,
 }
 
 /// What one container says about its own labels: the session block's
@@ -1185,6 +1425,10 @@ pub struct LabelsMeta {
     /// The transmitter whose records can carry a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_mac: Option<String>,
+    /// Multi-peer responder (0.6.0): every station whose records can carry a
+    /// label in this container. `peer_mac` is then absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
     /// The join over this container's records; `None` when it did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<JoinStats>,
@@ -1214,13 +1458,33 @@ impl Labeler {
         segment: Option<u32>,
     ) -> Result<(crate::export::Labels, JoinStats)> {
         let s = &self.shared;
-        let peer = s.peer_mac().ok_or_else(|| {
-            anyhow::anyhow!(
-                "the peer's MAC is not in the neighbour table yet (no sensing datagram has \
-                 crossed the link)"
-            )
-        })?;
-        let raw_records = raw_peer_records(raw, width, peer)?;
+        // Who can carry a label: (the ledger lines to use, the transmitter, the
+        // agreed rate). One peer reads every line, as 0.5.0 did; a multi-peer
+        // responder reads each station's own lines only.
+        let targets: Vec<(Option<Ipv4Addr>, [u8; 6], u32)> = if s.multi_peer {
+            let peers = s.resolved_peers();
+            if peers.is_empty() {
+                anyhow::bail!("no station has set up sensing with this responder yet");
+            }
+            let t: Vec<_> = peers
+                .iter()
+                .filter_map(|(ip, p)| p.mac.map(|m| (Some(*ip), m, p.rate_hz)))
+                .collect();
+            if t.is_empty() {
+                anyhow::bail!("no station's MAC is in the neighbour table yet");
+            }
+            t
+        } else {
+            let peer = s.peer_mac().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the peer's MAC is not in the neighbour table yet (no sensing datagram has \
+                     crossed the link)"
+                )
+            })?;
+            vec![(None, peer, s.rate_hz.load(Ordering::Relaxed) as u32)]
+        };
+        let macs: Vec<[u8; 6]> = targets.iter().map(|t| t.1).collect();
+        let by_mac = raw_records_by_mac(raw, width, &macs)?;
 
         // Flush under the lock, read outside it: the sensing threads must not
         // wait on a file read. Everything before `len` is whole lines.
@@ -1232,49 +1496,13 @@ impl Labeler {
                 .len()
         };
         let mut st = s.label.lock().unwrap_or_else(|e| e.into_inner());
-        let (lo, hi) = match (
-            raw_records.iter().map(|r| r.unix_ts_ns).min(),
-            raw_records.iter().map(|r| r.unix_ts_ns).max(),
-        ) {
+        let all = || by_mac.values().flatten().map(|r| r.unix_ts_ns);
+        let (lo, hi) = match (all().min(), all().max()) {
             (Some(a), Some(b)) => (a.saturating_sub(LEDGER_MARGIN_NS), b + LEDGER_MARGIN_NS),
             _ => (u64::MAX, u64::MAX),
         };
         let window = read_ledger_window(&s.ledger_path, st.cursor, len, lo, hi)?;
         st.cursor = st.cursor.max(window.next_cursor);
-
-        let mut records: Vec<PeerRecord> = raw_records
-            .iter()
-            .filter_map(|r| {
-                Some(PeerRecord {
-                    index: r.index,
-                    mono_us: r.mono_us,
-                    unix_ts_ns: r.unix_ts_ns,
-                    ntone: r.ntone,
-                    host_ns: window.wall.to_mono(r.unix_ts_ns)?,
-                })
-            })
-            .collect();
-        records.sort_by_key(|r| r.host_ns);
-        let rate = s.rate_hz.load(Ordering::Relaxed) as u32;
-        let window_us = effective_window_us(s.window_us, rate);
-        // The join sees only the datagrams inside this file's own record span
-        // (plus the window and 5 ms): the ledger window reaches into the
-        // neighbouring segments for its clock pairs, and their datagrams would
-        // otherwise count here as datagrams without a record.
-        let edge = 2 * window_us * 1000 + 5_000_000;
-        let events: Vec<RxEvent> = match (
-            records.iter().map(|r| r.unix_ts_ns).min(),
-            records.iter().map(|r| r.unix_ts_ns).max(),
-        ) {
-            (Some(a), Some(b)) => window
-                .events
-                .iter()
-                .filter(|e| e.unix_ns + edge >= a && e.unix_ns <= b + edge)
-                .copied()
-                .collect(),
-            _ => Vec::new(),
-        };
-        let (labels, stats) = join(&records, &events, window_us);
 
         if st.csv.is_none() {
             let path = s.root_dir.join(LABELS_NAME);
@@ -1284,49 +1512,107 @@ impl Labeler {
             writeln!(w, "{LABELS_HEADER}")?;
             st.csv = Some(w);
         }
-        let mac = util::format_mac(&peer);
         let seg = segment.map(|i| i.to_string()).unwrap_or_default();
         let mut map = crate::export::Labels::new();
-        let mut offsets = Vec::with_capacity(labels.len());
-        if let Some(w) = st.csv.as_mut() {
-            for l in &labels {
-                let r = records[l.record];
-                let e = events[l.event];
-                let label = csiq::SensingLabel {
-                    kind: e.kind as u8,
-                    setup_id: e.setup_id,
-                    instance_id: e.instance_id,
-                    offset_us: (l.offset_ns / 1000).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                    peer_tx_unix_ns: e.peer_tx_unix_ns,
-                };
-                map.insert(r.index, label);
-                offsets.push(l.offset_ns);
-                writeln!(
-                    w,
-                    "{seg},{},{},{mac},{},{},{},{},{},{}",
-                    r.unix_ts_ns,
-                    r.mono_us,
-                    r.ntone,
-                    e.kind.name(),
-                    e.setup_id,
-                    e.instance_id,
-                    label.offset_us,
-                    e.peer_tx_unix_ns
-                )?;
+        let mut combined = JoinStats::default();
+        let mut all_offsets: Vec<i64> = Vec::new();
+
+        for (ip, peer, rate) in &targets {
+            let raw_records: &[RawPeer] = by_mac.get(peer).map(Vec::as_slice).unwrap_or(&[]);
+            let mut records: Vec<PeerRecord> = raw_records
+                .iter()
+                .filter_map(|r| {
+                    Some(PeerRecord {
+                        index: r.index,
+                        mono_us: r.mono_us,
+                        unix_ts_ns: r.unix_ts_ns,
+                        ntone: r.ntone,
+                        host_ns: window.wall.to_mono(r.unix_ts_ns)?,
+                    })
+                })
+                .collect();
+            records.sort_by_key(|r| r.host_ns);
+            let window_us = effective_window_us(s.window_us, *rate);
+            // The join sees only the datagrams inside this peer's own record
+            // span (plus the window and 5 ms): the ledger window reaches into
+            // the neighbouring segments for its clock pairs, and their datagrams
+            // would otherwise count here as datagrams without a record.
+            let edge = 2 * window_us * 1000 + 5_000_000;
+            let events: Vec<RxEvent> = match (
+                records.iter().map(|r| r.unix_ts_ns).min(),
+                records.iter().map(|r| r.unix_ts_ns).max(),
+            ) {
+                (Some(a), Some(b)) => window
+                    .events
+                    .iter()
+                    .filter(|e| ip.is_none() || e.peer_ip == *ip)
+                    .filter(|e| e.unix_ns + edge >= a && e.unix_ns <= b + edge)
+                    .copied()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let (labels, stats) = join(&records, &events, window_us);
+
+            let mac = util::format_mac(peer);
+            let mut offsets = Vec::with_capacity(labels.len());
+            if let Some(w) = st.csv.as_mut() {
+                for l in &labels {
+                    let r = records[l.record];
+                    let e = events[l.event];
+                    let label = csiq::SensingLabel {
+                        kind: e.kind as u8,
+                        setup_id: e.setup_id,
+                        instance_id: e.instance_id,
+                        offset_us: (l.offset_ns / 1000).clamp(i32::MIN as i64, i32::MAX as i64)
+                            as i32,
+                        peer_tx_unix_ns: e.peer_tx_unix_ns,
+                    };
+                    map.insert(r.index, label);
+                    offsets.push(l.offset_ns);
+                    writeln!(
+                        w,
+                        "{seg},{},{},{mac},{},{},{},{},{},{}",
+                        r.unix_ts_ns,
+                        r.mono_us,
+                        r.ntone,
+                        e.kind.name(),
+                        e.setup_id,
+                        e.instance_id,
+                        label.offset_us,
+                        e.peer_tx_unix_ns
+                    )?;
+                }
+                w.flush()?;
             }
-            w.flush()?;
+            if s.multi_peer {
+                st.peer_totals.entry(mac).or_default().add(&stats, &offsets);
+            }
+            if targets.len() == 1 {
+                combined = stats;
+            } else {
+                accumulate(&mut combined, &stats);
+            }
+            all_offsets.extend(offsets);
         }
-        st.totals.add(&stats, &offsets);
+        if targets.len() > 1 {
+            let mut o = all_offsets.clone();
+            o.sort_unstable();
+            combined.offset_median_us = quantile(&o, 0.5);
+            combined.offset_p05_us = quantile(&o, 0.05);
+            combined.offset_p95_us = quantile(&o, 0.95);
+        }
+        st.totals.add(&combined, &all_offsets);
         tracing::info!(
             ?segment,
-            labelled = stats.labelled,
-            peer_records = stats.peer_records,
-            unlabelled = stats.unlabelled,
-            duplicate = stats.duplicate,
-            offset_median_us = ?stats.offset_median_us,
+            peers = targets.len(),
+            labelled = combined.labelled,
+            peer_records = combined.peer_records,
+            unlabelled = combined.unlabelled,
+            duplicate = combined.duplicate,
+            offset_median_us = ?combined.offset_median_us,
             "sensing labels joined"
         );
-        Ok((map, stats))
+        Ok((map, combined))
     }
 
     /// Record that a file could not be labelled. The session totals say so.
@@ -1345,8 +1631,20 @@ impl Labeler {
             label_version: csiq::tlv::SENSING_VERSION,
             segment,
             role: s.role.clone(),
-            setup_id: (setup_id != 0).then_some(setup_id),
-            peer_mac: s.peer_mac().as_ref().map(util::format_mac),
+            setup_id: (setup_id != 0 && !s.multi_peer).then_some(setup_id),
+            peer_mac: if s.multi_peer {
+                None
+            } else {
+                s.peer_mac().as_ref().map(util::format_mac)
+            },
+            peers: if s.multi_peer {
+                s.resolved_peers()
+                    .iter()
+                    .filter_map(|(_, p)| p.mac.as_ref().map(util::format_mac))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             join: outcome.as_ref().ok().cloned(),
             error: outcome.as_ref().err().map(|e| format!("{e:#}")),
         }
@@ -1381,12 +1679,38 @@ impl Labeler {
 
 /// The session's `summary.sensing`, from the setup and the label totals.
 pub fn finish(out: SensingOutcome, labeler: &Labeler) -> SensingSummary {
+    let resolved = if labeler.shared.multi_peer {
+        labeler.shared.resolved_peers()
+    } else {
+        Vec::new()
+    };
     let st = labeler
         .shared
         .label
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let peers = resolved
+        .into_iter()
+        .map(|(ip, p)| {
+            let mac = p.mac.as_ref().map(util::format_mac);
+            PeerSummary {
+                ip: ip.to_string(),
+                join: mac
+                    .as_ref()
+                    .and_then(|m| st.peer_totals.get(m))
+                    .and_then(Totals::summary),
+                mac,
+                setup_id: p.setup_id,
+                exchange: Exchange::from_code(p.exchange).map(|e| e.name().to_string()),
+                rate_hz: p.rate_hz,
+                terminated: p.terminated,
+                received: p.received,
+            }
+        })
+        .collect();
     SensingSummary {
+        resetups: out.resetups,
+        peers,
         role: out.role,
         setup: out.setup,
         setup_id: out.setup_id,
@@ -1534,6 +1858,7 @@ mod tests {
             instance_id: id,
             unix_ns: 0,
             peer_tx_unix_ns: 0,
+            peer_ip: None,
         }
     }
 
@@ -1631,6 +1956,11 @@ mod tests {
 
     /// A labeler over a written ledger, as `start` would build it.
     fn labeler_over(root: &Path, ledger: &str) -> Labeler {
+        labeler_with(root, ledger, BTreeMap::new())
+    }
+
+    /// The same, as a multi-peer responder holding `peers` when non-empty.
+    fn labeler_with(root: &Path, ledger: &str, peers: BTreeMap<Ipv4Addr, PeerState>) -> Labeler {
         let ledger_path = root.join(LEDGER_NAME);
         fs::write(&ledger_path, ledger).unwrap();
         let file = fs::OpenOptions::new()
@@ -1641,6 +1971,11 @@ mod tests {
             shared: Arc::new(Shared {
                 sock: UdpSocket::bind("127.0.0.1:0").unwrap(),
                 peer: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9),
+                multi_peer: !peers.is_empty(),
+                peers: Mutex::new(peers),
+                last_sr2si_ns: AtomicU64::new(0),
+                resetups: AtomicU64::new(0),
+                responder_lost: Duration::from_secs(10),
                 ledger: Mutex::new(BufWriter::new(file)),
                 counts: Counts::default(),
                 setup_state: AtomicU8::new(SETUP_ACCEPTED),
@@ -1749,6 +2084,7 @@ mod tests {
                 sent: BTreeMap::new(),
                 received: BTreeMap::new(),
                 ledger_path: root.join(LEDGER_NAME),
+                resetups: 0,
             },
             &labeler,
         );
@@ -1835,6 +2171,134 @@ mod tests {
         }
         assert!(last_cursor > 0);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Two stations sound one access point, interleaved 5 ms apart. Each
+    /// station's records join its own datagrams only, although the other
+    /// station's datagram is nearer in time for half of them.
+    #[test]
+    fn a_multi_peer_responder_labels_each_station_against_its_own_datagrams() {
+        let root = scratch("multi");
+        let a_ip: Ipv4Addr = "10.149.0.11".parse().unwrap();
+        let b_ip: Ipv4Addr = "10.149.0.12".parse().unwrap();
+        let mut ledger = format!("{LEDGER_HEADER}\n");
+        let mut raw = Vec::new();
+        for i in 0..6u64 {
+            let ta = T0 + i * 10_000_000;
+            let tb = ta + 5_000_000;
+            ledger.push_str(&format!(
+                "rx,si2sr,7,{},{},{ta},0,0,{a_ip}\n",
+                i + 1,
+                ta - WALL_MINUS_MONO
+            ));
+            ledger.push_str(&format!(
+                "rx,si2sr,9,{},{},{tb},0,0,{b_ip}\n",
+                100 + i,
+                tb - WALL_MINUS_MONO
+            ));
+            // Each record 150 µs after its own station's datagram. With every
+            // line as one peer's events, the 10 ms grid of A and B's offset 5 ms
+            // grid would both sit inside a 2 ms window of some record.
+            raw.extend(raw_rec(PEER, ta + 150_000, 1 + i));
+            raw.extend(raw_rec(OTHER, tb + 150_000, 1 + i));
+        }
+        let raw_path = root.join("capture.raw");
+        fs::write(&raw_path, raw).unwrap();
+        let mut peers = BTreeMap::new();
+        for (ip, mac, setup) in [(a_ip, PEER, 7u16), (b_ip, OTHER, 9u16)] {
+            peers.insert(
+                ip,
+                PeerState {
+                    setup_id: setup,
+                    exchange: Exchange::Both.code(),
+                    rate_hz: 100,
+                    terminated: false,
+                    received: 6,
+                    mac: Some(mac),
+                },
+            );
+        }
+        let labeler = labeler_with(&root, &ledger, peers);
+        let (labels, stats) = labeler
+            .label_raw(&raw_path, csiq::Width::W80, None)
+            .unwrap();
+        assert_eq!(stats.peer_records, 12);
+        assert_eq!(stats.labelled, 12);
+        // A's records are the even indices, B's the odd ones.
+        for (idx, l) in &labels {
+            if idx % 2 == 0 {
+                assert_eq!(l.setup_id, 7, "record {idx} belongs to station A");
+                assert!((1..=6).contains(&l.instance_id));
+            } else {
+                assert_eq!(l.setup_id, 9, "record {idx} belongs to station B");
+                assert!((100..=105).contains(&l.instance_id));
+            }
+        }
+        let meta = labeler.meta(None, &Ok(stats));
+        assert_eq!(meta.peer_mac, None);
+        assert_eq!(meta.peers.len(), 2);
+
+        let summary = finish(
+            SensingOutcome {
+                role: "responder".into(),
+                setup: "accepted".into(),
+                setup_id: Some(9),
+                exchange: Some("both".into()),
+                rate_hz: 100,
+                peer_mac: None,
+                sent: BTreeMap::new(),
+                received: BTreeMap::new(),
+                ledger_path: root.join(LEDGER_NAME),
+                resetups: 0,
+            },
+            &labeler,
+        );
+        assert_eq!(summary.peers.len(), 2);
+        assert!(summary
+            .peers
+            .iter()
+            .all(|p| p.join.as_ref().map(|j| j.labelled) == Some(6)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A 0.5.0 ledger has no `peer_ip` column; it still reads, as one peer.
+    #[test]
+    fn a_ledger_without_the_peer_column_still_reads() {
+        let root = scratch("old-ledger");
+        let p = root.join(LEDGER_NAME);
+        fs::write(
+            &p,
+            "event,kind,setup_id,instance_id,mono_ns,unix_ns,peer_tx_unix_ns,aux\n\
+rx,si2sr,7,1,1000,1,0,0\n",
+        )
+        .unwrap();
+        let (ev, _) = read_ledger(&p).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].peer_ip, None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_initiator_gives_up_on_a_silent_responder_only_after_the_window() {
+        let lost = Duration::from_secs(10);
+        let s = 1_000_000_000u64;
+        // Instances began at 100 s; no SR2SI yet.
+        assert!(!responder_lost(105 * s, 100 * s, 0, lost));
+        assert!(responder_lost(111 * s, 100 * s, 0, lost));
+        // The last SR2SI at 120 s keeps it alive until 130 s.
+        assert!(!responder_lost(125 * s, 100 * s, 120 * s, lost));
+        assert!(responder_lost(131 * s, 100 * s, 120 * s, lost));
+        // 0 keeps the 0.5.0 behaviour.
+        assert!(!responder_lost(10_000 * s, 0, 0, Duration::ZERO));
+    }
+
+    #[test]
+    fn multi_peer_is_a_responder_setting() {
+        let mut c = profile("ap", "[sensing]\nenabled = true\nmulti_peer = true\n");
+        c.validate().unwrap();
+        c.sensing.role = "initiator".into();
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("multi_peer"), "{e}");
     }
 
     #[test]

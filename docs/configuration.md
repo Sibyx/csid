@@ -606,6 +606,8 @@ free.
 | `port` | int | `4950` | UDP port on both ends. |
 | `setup_timeout_s` | int | `60` | How long the initiator repeats its request before it gives up. A timeout leaves the session running with no instances and `setup = "timeout"`. |
 | `join_window_us` | int | `2000` | Half-width of the label join's window around the median delay. Must be below half an instance period. |
+| `multi_peer` | bool | `false` | 0.6.0, responder only. Answer a setup from any station on the link, one setup per station, each labelled against its own datagrams (`summary.sensing.peers`). `[link].peer` is still required but no longer filters. Each station needs its own `[link].address`. |
+| `responder_lost_s` | int | `10` | 0.6.0, initiator with `exchange = "both"`. No SR2SI for this long: stop the instances, take a new setup ID and repeat the setup request until a responder answers (`summary.sensing.resetups`). `0` keeps the 0.5.0 behaviour. |
 
 `[link].traffic_hz` must be `0` with `[sensing]`: the instances are the paced stream,
 and a second stream would put unlabelled frames between them.

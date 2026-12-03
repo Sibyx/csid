@@ -915,6 +915,9 @@ pub fn run_session(
     // so the radio is free while the session seals and exports. The counters
     // are read first; the guard owns them.
     let link_traffic = link_guard.traffic_counts();
+    // The station table exists only while the access point does.
+    let link_stations =
+        (cfg.capture.mode == "ap").then(|| crate::link::read_stations(&cfg.ap.interface));
     let sensing_labeler = sensing_run
         .as_ref()
         .map(crate::sensing::SensingRun::labeler);
@@ -991,6 +994,7 @@ pub fn run_session(
             skipped,
         });
     }
+    summary.link_stations = link_stations;
 
     // Sensing labels. A segmented session labelled each segment as it sealed
     // (`segment::seal_one`); an unsegmented one has one raw file, labelled
@@ -1508,6 +1512,7 @@ fn base_summary(counters: &Counters) -> SummaryMeta {
         tone_counts: Vec::new(),
         inject: None,
         link_traffic: None,
+        link_stations: None,
         sensing: None,
         ble: None,
         timesync: None,

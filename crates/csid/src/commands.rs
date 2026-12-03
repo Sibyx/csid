@@ -51,6 +51,51 @@ pub fn run(
     Ok(())
 }
 
+/// The outcome of validating one profile file: its name and the error, if any.
+pub fn validate_profile(path: &Path, experiment_dir: &Path) -> (String, Option<String>) {
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let outcome = ExperimentConfig::resolve(&name, experiment_dir)
+        .and_then(|cfg| {
+            cfg.validate()?;
+            radio::resolve(&cfg.radio)?;
+            Ok(())
+        })
+        .err()
+        .map(|e| format!("{e:#}"));
+    (name, outcome)
+}
+
+/// `csid validate --all` — every profile in the experiments directory, one
+/// line each, no hardware. Exits non-zero when any profile fails, naming each.
+pub fn validate_all(experiment_dir: &Path) -> Result<()> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(experiment_dir)
+        .with_context(|| format!("reading {}", experiment_dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    paths.sort();
+    let mut failed = Vec::new();
+    for p in &paths {
+        let (name, err) = validate_profile(p, experiment_dir);
+        match err {
+            None => println!("ok      {name}"),
+            Some(e) => {
+                println!("FAILED  {name}: {e}");
+                failed.push(name);
+            }
+        }
+    }
+    println!("{} profiles, {} failed", paths.len(), failed.len());
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} profile(s) failed: {}", failed.len(), failed.join(", "))
+    }
+}
+
 /// `csid validate <experiment>` — config + radio-resolution dry run.
 pub fn validate(experiment: &str, experiment_dir: &Path, probe: bool) -> Result<()> {
     let cfg = ExperimentConfig::resolve(experiment, experiment_dir)?;
@@ -855,6 +900,29 @@ fn worse_of(a: Verdict, b: Verdict) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One process validates the catalogue and names every failure.
+    #[test]
+    fn validate_all_names_the_profiles_that_fail() {
+        let dir = std::env::temp_dir().join(format!("csid-validate-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = "[radio]\ninterface = \"wlp1s0\"\nchannel = 48\nwidth = \"HT20\"\n\
+                    [capture]\nmode = \"passive\"\nduration = \"60s\"\n";
+        std::fs::write(dir.join("good.toml"), good).unwrap();
+        // A segment longer than the session is refused by validate().
+        let bad = format!("{good}segment_duration = \"2h\"\n");
+        std::fs::write(dir.join("bad.toml"), bad).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a profile").unwrap();
+
+        assert_eq!(validate_profile(&dir.join("good.toml"), &dir).1, None);
+        assert!(validate_profile(&dir.join("bad.toml"), &dir).1.is_some());
+        let e = validate_all(&dir).unwrap_err().to_string();
+        assert!(e.contains("1 profile(s) failed: bad"), "{e}");
+        std::fs::remove_file(dir.join("bad.toml")).unwrap();
+        validate_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `iw phy phy1 channels`, monad02, 2026-12-02 (iw 6.7).
     #[test]

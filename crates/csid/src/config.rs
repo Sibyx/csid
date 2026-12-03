@@ -300,6 +300,21 @@ pub struct SensingConfig {
     /// median delay between a CSI record and its datagram reaching the socket.
     #[serde(default = "default_sensing_window")]
     pub join_window_us: u64,
+    /// Responder only (0.6.0): answer a setup from ANY station on the link,
+    /// each in its own setup, instead of from `link.peer` alone. An access point
+    /// with several stations then labels every station's records, per station.
+    #[serde(default)]
+    pub multi_peer: bool,
+    /// Initiator only (0.6.0), with `exchange = "both"`: after this many seconds
+    /// without an SR2SI the responder is taken as gone, the instances stop and
+    /// the setup request is repeated until a responder answers again. 0 keeps
+    /// the 0.5.0 behaviour (send instances until the session ends).
+    #[serde(default = "default_sensing_responder_lost")]
+    pub responder_lost_s: u64,
+}
+
+fn default_sensing_responder_lost() -> u64 {
+    10
 }
 
 fn default_sensing_role() -> String {
@@ -332,6 +347,8 @@ impl Default for SensingConfig {
             port: default_sensing_port(),
             setup_timeout_s: default_sensing_setup_timeout(),
             join_window_us: default_sensing_window(),
+            multi_peer: false,
+            responder_lost_s: default_sensing_responder_lost(),
         }
     }
 }
@@ -388,6 +405,18 @@ impl SensingConfig {
                 "sensing.join_window_us must be 1..{half_period_us} at {} Hz (got {})",
                 self.rate_hz,
                 self.join_window_us
+            );
+        }
+        if self.multi_peer && self.role != "responder" {
+            anyhow::bail!(
+                "sensing.multi_peer is a responder setting: an initiator senses one peer, the \
+                 `link.peer` it sends its setup to"
+            );
+        }
+        if self.responder_lost_s > 3600 {
+            anyhow::bail!(
+                "sensing.responder_lost_s must be 0..=3600 (got {})",
+                self.responder_lost_s
             );
         }
         Ok(())
