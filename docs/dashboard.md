@@ -1,15 +1,18 @@
 # csiscope — the live CSI console
 
 A second binary that subscribes to `csid`'s live stream and serves a browser
-console: every representation the Wi-Fi sensing literature actually uses, plus
-the node's configuration and unit control, on one unauthenticated page.
+console: the device-free statistic the thesis uses, every representation the
+Wi-Fi sensing literature actually uses, and a read-only description of the
+node, on one unauthenticated page that cannot change anything.
 
 ```console
 $ csiscope                                  # http://127.0.0.1:8088
-$ csiscope --bind 0.0.0.0:8088              # reachable from a laptop
+$ csiscope --bind 100.64.0.13:8088          # this node's tailnet address (the fleet default)
 $ csiscope --udp-bind 0.0.0.0:5599          # off-node, via [stream] transport = "udp"
-$ csiscope --read-only                      # views only: no config, no unit control
 ```
+
+On the fleet, every node's console is also reachable from the lab intranet at
+`http://ccx33.monad.tailnet:8097/<node>/` — see [From the intranet](#from-the-intranet).
 
 It is a **strict consumer**. It never touches the radio, never writes to the
 capture path, and holds nothing the daemon needs. If it dies mid-experiment the
@@ -27,6 +30,62 @@ The console exists for the two questions that only a live view answers:
   sounding the channel?
 - **Showing the work.** A waterfall and a Doppler spectrogram of a real channel
   are the most direct explanation of what this project measures.
+
+## The page, top to bottom
+
+The grid has four labelled groups, in the order an operator asks the
+questions:
+
+1. **Device-free estimate** — scattered power per injector link, and the
+   inputs it depends on: RSSI, the capture yield, the injector's metronome and
+   the node's own state.
+2. **The channel** — the waterfall, spectrum, Doppler and per-tone views,
+   scoped to one record class and one transmitter.
+3. **Signal diagnostics** — phase, impulse response, complex plane, chains,
+   inter-arrival and clocks: is this really CSI, and can it be trusted.
+4. **What the radio delivered** — the per-record labels, who sounds the
+   channel, the class census, the PHY mix, the extraction checks and the
+   stream's health.
+
+## Scattered power per link — the thesis statistic, live
+
+The first panel computes, on the node, the statistic the thesis estimator
+reads: the share of a link's received power that changes inside a block. It is
+a port of `monad_knowledge/csi/scattered.py` (monad-knowledge) with the block
+recipe of the study that produced the thesis's 30-s series
+(`notebooks/studies/2026-11-26-scattered-power/fullday.py`):
+
+- injector frames only: source `02:6d:6f:6e:*`, legacy OFDM, 52 tones, two
+  receive chains, the four lowest tones dropped;
+- 30-s blocks on the wallclock grid; every 10th frame with its next injector
+  frame; a block needs at least 900 frames;
+- the frames are reduced to the dominant channel state, aligned in phase and
+  delay slope, and the receiver noise comes from the frame pairs;
+- the incoherent share in 10-s sub-blocks, times the mean RSSI of both chains,
+  in natural-log units; a share at or below 1e-5 is on the floor and the table
+  says so.
+
+Each link is drawn relative to its own median over the six hours the console
+keeps, because the absolute level depends on the link geometry. Measured in
+this project the series is proportional to the Bluetooth devices in range of
+the receiver. It is not a head count.
+
+Two differences from the offline reduction are deliberate. A block is keyed by
+the full transmitter MAC, where `fullday.py` pools every injector MAC of a
+capture (the same thing on the reference arm, which has one injector). And a
+block continues across a `csid` restart, where the offline reduction reads one
+segment file at a time.
+
+The statistic needs every frame of a link, so it is fed from the ingest thread,
+not from the ring, and it reduces a closed block on its own thread. On a Mac a
+750-pair block (250 Hz for 30 s) costs 184 ms (`cargo bench -p csiscope --
+scattered/`); the table's `cost` column shows what it costs on the node.
+Parity with the package is a test: `scattered::tests::matches_the_package_statistic`
+reads integers and expected values that the package computed
+(`notebooks/studies/2026-12-03-csiscope-scattered-parity/`, monad-knowledge).
+
+A node clock that chrony steps during a capture shows as a jump of the block
+times. Nodes have no RTC; the jump is a fact of the data, not of the console.
 
 ## Capture yield — read this before the record class
 
@@ -128,6 +187,9 @@ mean those frames are never recorded — the opposite of what the console does.
 
 | Panel | What it shows | Grounding |
 |---|---|---|
+| **Scattered power per link** | `ln`(incoherent share × received power) per 30-s block, per injector link | `monad_knowledge.csi.scattered`; Patwari & Wilson 2011 and Wilson & Patwari 2011 (static against affected multipath power) |
+| **Node** | radio (NIC) and SoC temperature over the node ticks, throttle bits, spool, load | `csiq::NodeState` — temperature orders phase drift; only the radio generates the CSI |
+| **Record labels** | looped-back own transmissions, bandwidth and antenna words, measured chains, 802.11bf sensing labels | `CsiRecord::mono_us`, `bw_antsel`, `RSSI_NO_MEASUREMENT`, TLV `0x30` |
 | **Capture** | yield, run id, tuned channel, commanded interval, BLE | `csid`'s own status document — the half the live stream cannot report |
 | **Metronome** | delivered against commanded, inter-arrival as slot multiples | measured: 61.3 Hz against a commanded 100 Hz on 2.4 GHz, 99.4 Hz on 5 GHz |
 | **Band plan** | where BLE's channels fall in this tone grid, over the median `\|H(f)\|` | the EXP-010 spectral derivation; ABBA-probe artefact regions |
@@ -223,38 +285,50 @@ about a factor of two in main-lobe width and buys ~30 dB of sidelobe
 suppression. Bin spacing is interpolation; the true resolution is `1/BW`, which
 the readout states.
 
-## Configuration and control
+## The Node tab
 
-The **Config** tab reads `/etc/csid/config.toml` and `/etc/csid/experiments/`,
-edits them, and drives `systemctl`.
+The console has no write surface (`server.rs`, `console.rs`). The **Node** tab
+describes the node: versions, kernel, the experiment profiles with the tuning
+`csid` would resolve for each and the state of their units, the journal of this
+project's own units, the capability envelope, and `csid doctor`. A profile is
+parsed with `csid`'s own `ExperimentConfig` and checked with the same
+`caps::validate_radio` the daemon runs, so the tab says exactly what
+`csid validate` would say. Configuration is Ansible's; a capture is armed by a
+merged plan.
 
-Validation is not reimplemented: an experiment is parsed with `csid`'s own
-`ExperimentConfig` and checked with the same `caps::validate_radio` the daemon
-runs, so the console rejects exactly what `csid validate` rejects — including
-"160 MHz is not valid on 2.4 GHz" and "channel 132 belongs to no 160 MHz group".
-An invalid configuration is never written. Writes are atomic (temp file +
-rename), so a half-written file can never be what `systemctl start` picks up.
-
-**Sessions** browses the spool and shows each sidecar verbatim; **Node** shows
-the capability envelope and runs `csid doctor`.
+The old Config and Sessions tabs and the `--read-only` flag are gone. The flag
+is still accepted and ignored, so an older unit file does not stop the console
+from starting.
 
 ## Security
 
-The console has **no authentication**. It is a lab instrument, and on anything
-but loopback it hands node configuration and unit control to whoever can reach
-the port. That is a deployment constraint, not an oversight:
+The console has **no authentication** and **no route that changes anything**.
+An exposed port can only look. It still describes the node, its profiles and
+its journal, which is a disclosure:
 
-- `--bind` defaults to `127.0.0.1:8088`, so exposing it is an explicit act.
-- `--read-only` serves every view and refuses every write.
-- Unit control is restricted to an allowlist of this project's own units, and
-  every name reaching the filesystem or `systemctl` is checked against a strict
-  pattern first. Nothing is interpolated into a shell.
+- `--bind` defaults to `127.0.0.1:8088`; the fleet binds each node's own
+  tailnet address, never `0.0.0.0`.
+- Every name that reaches the filesystem or `systemctl` is checked against a
+  strict pattern; the journal is readable only for this project's units.
+  Nothing is interpolated into a shell.
+- `/public/` is the view for anyone else: the same analysis at a fixed 5 fps,
+  at most eight viewers, no Node tab and no Capture panel, every source MAC
+  replaced by a per-process alias, the run and session identifiers blanked,
+  and the 802.11bf setup and instance ids removed (`server.rs`, `public_frame`).
 
-Reach it over the tailnet or an SSH tunnel rather than binding `0.0.0.0`:
+## From the intranet
 
-```console
-$ ssh -N -L 8088:127.0.0.1:8088 monad05
-```
+The headscale ACL lets only the operator and the control host reach a node, so
+the team reaches the consoles through ccx33. `roles/intranet` in monad-knowledge
+serves `http://ccx33.monad.tailnet:8097/` (and `csiscope.monad.internal`): the
+root lists the nodes, and `/<node>/` proxies to that node's `/public/` view on
+its tailnet `:8088`. nginx resolves the node name per request through
+tailscaled's resolver, so a node that is off the tailnet answers 502 on its own
+path and cannot fail the reload. Access is the grantable `csiscope` service in
+`infra/access/services.yml`; granting port 8097 grants no node address.
+
+The operator view stays where it was: `http://<node>:8088/` from the
+operator's own machine, or an SSH tunnel.
 
 ## One subscriber per socket
 
@@ -282,8 +356,7 @@ manages `csiscope.service`. The relevant knobs:
 
 ```yaml
 csid_csiscope_enabled: true
-csid_csiscope_bind: "127.0.0.1:8088"   # widen only with read_only, or use the tailnet
-csid_csiscope_read_only: false
+csid_csiscope_bind: "127.0.0.1:8088"   # group_vars/csi_nodes binds the node's tailnet address
 csid_csiscope_autostart: true
 csid_csiscope_history: 8192            # records retained for the windowed views
 csid_csiscope_coeff_budget: 4000000    # I/Q coefficient ceiling (~16 MiB)
@@ -299,8 +372,21 @@ pure consumer, so restarting it cannot disturb a capture.
 
 ## Cost
 
-Analysis runs per connected client, on a blocking thread, at the client's frame
-rate. Two bounds keep it flat on a Pi 5 that is also capturing:
+Two costs run whether anyone watches or not, on every node with the console
+enabled:
+
+- **Scattered power.** The ingest thread tests every record's MAC prefix and,
+  for one injector frame in ten, copies 768 bytes. When a 30-s block closes, a
+  separate thread reduces it: 184 ms per 750-pair block on an Apple-silicon
+  Mac. **The cost on a Pi 5 is not measured.** The `cost` column of the panel
+  table reports it per block; read it on one node before the whole fleet runs
+  this build.
+- **Node state.** One branch per record; a record with a tick costs a mutex
+  and a push into a 720-entry history.
+
+The windowed analysis runs per distinct view of the connected clients, on a
+blocking thread, at the clients' frame rate. Two bounds keep it flat on a Pi 5
+that is also capturing:
 
 - the ring is bounded by record count **and** a total I/Q coefficient budget, so
   the footprint does not scale with tone count;

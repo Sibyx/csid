@@ -164,6 +164,10 @@ fn accept(hub: &Hub, bytes: &[u8]) {
     // The on-demand stream uplink (uplink.rs): one atomic load when nobody
     // listens, a bounded non-blocking hand-over when somebody does.
     crate::uplink::offer(dg.session_uid, dg.seq, gap, &rec);
+    // Every record, before the ring can evict it: a block statistic needs all
+    // of a link's frames, and a tick of node state rides on one record only.
+    hub.scattered.offer(&rec);
+    hub.node.offer(&rec);
     hub.push(Sample {
         session_uid: dg.session_uid,
         seq: dg.seq,

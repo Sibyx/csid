@@ -654,7 +654,21 @@ impl Analysis {
             })
             .collect();
 
+        // -- the thesis statistic, the node, and the per-record labels --------
+        //
+        // None of the three is scoped to the class or the transmitter. The
+        // scattered-power links are the injector's records whatever the
+        // operator selected, the node state is the node's, and the labels
+        // describe what the radio delivered on the whole channel.
+        let scattered = scattered_info(hub, &mut sc.section);
+        let newest_ns = sc.all.last().map_or(0, |smp| smp.rec.unix_ts_ns);
+        let node = node_info(hub, newest_ns, &mut sc.section);
+        let labels = frame_labels(&sc.all);
+
         let h = &mut sc.header;
+        h.scattered = scattered;
+        h.node = node;
+        h.labels = labels;
         h.waterfall.scope = if all_scope { "all" } else { "class" };
         h.waterfall.bins = wf_bins;
         h.waterfall.span_mhz = wf_span_hz / 1e6;
@@ -1340,6 +1354,147 @@ fn talkers(window: &[Sample], acc: &mut Vec<(Mac, TalkerAcc)>) -> Vec<Talker> {
 fn control_freq_mhz(rec: &CsiRecord) -> Option<f64> {
     let band = csid::caps::infer_band(rec.channel)?;
     csid::caps::channel_to_freq(band, rec.channel).map(|f| f as f64)
+}
+
+/// The live scattered-power series of every injector link, as header fields
+/// plus four concatenated f32 arrays: `sp_t` (seconds before the newest block
+/// start), `sp_v` (`ln` scattered power, NaN for a gap), `sp_share` (incoherent
+/// share in 10-s sub-blocks) and `sp_state` (state share).
+fn scattered_info(hub: &Hub, section: &mut crate::frame::F32Section) -> crate::wire::ScatteredInfo {
+    use crate::scattered as sp;
+    let series = hub.scattered.snapshot();
+    let t_end_s = series
+        .iter()
+        .filter_map(|s| s.points.back().map(|p| p.start_s))
+        .max()
+        .unwrap_or(0);
+    let total: usize = series.iter().map(|s| s.points.len()).sum();
+    let (mut t, mut v, mut share, mut state) = (
+        Vec::with_capacity(total),
+        Vec::with_capacity(total),
+        Vec::with_capacity(total),
+        Vec::with_capacity(total),
+    );
+    let mut links = Vec::with_capacity(series.len());
+    for s in &series {
+        let offset = t.len();
+        let mut sps = Vec::with_capacity(s.points.len());
+        for p in &s.points {
+            t.push(-((t_end_s.saturating_sub(p.start_s)) as f32));
+            v.push(p.sp.map_or(f32::NAN, |x| x as f32));
+            share.push(p.stats.share_10.map_or(f32::NAN, |x| x as f32));
+            state.push(if p.frames >= sp::MIN_FRAMES {
+                p.stats.state_share as f32
+            } else {
+                f32::NAN
+            });
+            if let Some(x) = p.sp {
+                sps.push(x);
+            }
+        }
+        sps.sort_by(|a, b| a.total_cmp(b));
+        links.push(crate::wire::ScatteredLink {
+            mac: Mac(s.mac),
+            offset,
+            points: s.points.len(),
+            open_frames: s.open_frames,
+            last: s.points.back().copied(),
+            median_sp: (!sps.is_empty()).then(|| sps[sps.len() / 2]),
+        });
+    }
+    section.push("sp_t", &t);
+    section.push("sp_v", &v);
+    section.push("sp_share", &share);
+    section.push("sp_state", &state);
+    crate::wire::ScatteredInfo {
+        block_s: sp::BLOCK_S,
+        sub_s: sp::SUB_SECONDS[0],
+        step: sp::STEP,
+        min_frames: sp::MIN_FRAMES,
+        t_end_s,
+        links,
+    }
+}
+
+/// The newest node state, and its temperature history as `node_t` (seconds
+/// before the newest tick), `node_nic_c` and `node_soc_c`.
+fn node_info(
+    hub: &Hub,
+    newest_record_ns: u64,
+    section: &mut crate::frame::F32Section,
+) -> crate::wire::NodeInfo {
+    let s = hub.node.snapshot();
+    let last_ns = s.history.back().map_or(0, |t| t.at_ns);
+    let (mut t, mut nic, mut soc) = (Vec::new(), Vec::new(), Vec::new());
+    for k in &s.history {
+        t.push(-((last_ns.saturating_sub(k.at_ns)) as f64 / 1e9) as f32);
+        nic.push(k.nic_c.unwrap_or(f32::NAN));
+        soc.push(k.soc_c.unwrap_or(f32::NAN));
+    }
+    section.push("node_t", &t);
+    section.push("node_nic_c", &nic);
+    section.push("node_soc_c", &soc);
+    crate::wire::NodeInfo {
+        ticks: s.ticks,
+        soc_temp_c: s.soc_temp_mc.value.map(|v| v as f64 / 1000.0),
+        nic_temp_c: s.nic_temp_c.value,
+        throttle_flags: s.throttle_flags.value,
+        spool_free_bytes: s.spool_free_bytes.value,
+        load: s.load_m.value.map(|v| v as f64 / 1000.0),
+        age_s: (s.ticks > 0 && newest_record_ns >= last_ns)
+            .then(|| (newest_record_ns - last_ns) as f64 / 1e9),
+        history: s.history.len(),
+    }
+}
+
+/// Per-record labels over the whole window: sensing labels, bandwidth and
+/// antenna words, measured chains and looped-back own transmissions.
+fn frame_labels(all: &[Sample]) -> crate::wire::FrameLabels {
+    let mut out = crate::wire::FrameLabels {
+        window: all.len(),
+        ..Default::default()
+    };
+    let mut setups: Vec<u16> = Vec::new();
+    for smp in all {
+        let r = &smp.rec;
+        if r.mono_us.is_none() {
+            out.loopback += 1;
+        }
+        if let Some(b) = r.bw_antsel {
+            out.bw_known += 1;
+            out.bandwidth.add(b.bandwidth);
+            out.antenna.add(match (b.ant_a(), b.ant_b()) {
+                (true, true) => "AB",
+                (true, false) => "A",
+                (false, true) => "B",
+                (false, false) => "none",
+            });
+        }
+        for (i, m) in r.chains_measured().into_iter().enumerate() {
+            if out.chain_measured.len() <= i {
+                out.chain_measured.resize(i + 1, 0);
+            }
+            if m {
+                out.chain_measured[i] += 1;
+            }
+        }
+        if let Some(l) = r.sensing {
+            let s = &mut out.sensing;
+            s.labelled += 1;
+            s.kinds.add(l.kind_name().unwrap_or("other"));
+            if !setups.contains(&l.setup_id) {
+                setups.push(l.setup_id);
+            }
+            s.last_kind = Some(l.kind_name().unwrap_or("other"));
+            s.last_setup_id = Some(l.setup_id);
+            s.last_instance_id = Some(l.instance_id);
+            s.last_offset_us = Some(l.offset_us);
+            s.last_peer_lag_ms = (l.peer_tx_unix_ns > 0)
+                .then(|| (r.unix_ts_ns as f64 - l.peer_tx_unix_ns as f64) / 1e6);
+        }
+    }
+    out.sensing.setups = setups.len();
+    out
 }
 
 #[cfg(test)]
@@ -2049,6 +2204,29 @@ mod tests {
             "wf_rows",
             "n_f32",
             "n_u8",
+            "scattered.block_s",
+            "scattered.sub_s",
+            "scattered.min_frames",
+            "scattered.t_end_s",
+            "scattered.links",
+            "node.ticks",
+            "node.history",
+            "labels.window",
+            "labels.loopback",
+            "labels.bw_known",
+            "labels.bandwidth",
+            "labels.antenna",
+            "labels.chain_measured",
+            "labels.sensing.labelled",
+            "labels.sensing.kinds",
+            "labels.sensing.setups",
+            "f32.sp_t",
+            "f32.sp_v",
+            "f32.sp_share",
+            "f32.sp_state",
+            "f32.node_t",
+            "f32.node_nic_c",
+            "f32.node_soc_c",
             "waterfall.scope",
             "waterfall.bins",
             "waterfall.span_mhz",

@@ -27,6 +27,8 @@
     <div class="tile"><span class="k">mcs</span><span class="v" id="t-phy">—</span></div>
     <div class="tile"><span class="k">rssi</span><span class="v" id="t-rssi">—</span></div>
     <div class="tile"><span class="k">bundle</span><span class="v" id="t-bundle">—</span></div>
+    <div class="tile" id="tile-sp" title="injector links with a scattered-power value in the newest 30-s block, of the links heard"><span class="k">links</span><span class="v" id="t-sp">—</span></div>
+    <div class="tile" id="tile-nic" title="the radio's die temperature from the newest node tick — the CSI comes from this chip"><span class="k">nic</span><span class="v" id="t-nic">—</span></div>
     <div class="tile"><span class="k">records</span><span class="v" id="t-records">—</span></div>
   </div>
 
@@ -143,6 +145,31 @@
   <section id="tab-scope" class="tab on">
     <div class="grid">
 
+      <div class="group-head" id="g-thesis">
+        <h2>Device-free estimate</h2>
+        <p>the thesis statistic on each injector link, and the inputs it depends on</p>
+      </div>
+
+      <figure class="panel span2 tall" id="p-scattered" data-help="Each point is one 30-s block of one injector link (transmitter 02:6d:6f:6e:*, legacy 52-tone frames, both chains). Inside the block, every 10th frame is paired with the next injector frame; frames outside the dominant channel state are dropped, and the rest are aligned in phase and delay slope. The incoherent share is the per-tone variance inside 10-s sub-blocks, minus the receiver noise estimated from the frame pairs, over the mean power minus that noise: 0 is a static channel, 1 is nothing static. Scattered power is that share times the received power of both chains, in natural-log units. Each link is drawn relative to its own median over the shown hours, because its absolute level depends on the link geometry. Measured in this project, the series is proportional to the Bluetooth devices in range of the receiver. It is not a head count. A gap is a block with fewer than 900 injector frames, or fewer than 60 frames in one state. The computation is the one in monad_knowledge.csi.scattered that the thesis uses, checked against it on a fixture. Grounding for the split into static and affected multipath power: Patwari and Wilson, Spatial Models for Human Motion-Induced Signal Strength Variance on Static Links (IEEE TIFS, 2011); Wilson and Patwari, See-Through Walls (IEEE TMC, 2011).">
+        <figcaption>
+          <span class="title">Scattered power per link</span>
+          <span class="sub">ln(incoherent share × received power) per 30-s block, minus the link's own median · last 6 h</span>
+          <span class="readout" id="r-scattered"></span>
+        </figcaption>
+        <canvas></canvas>
+        <div class="legend-row" id="sp-legend"></div>
+        <div class="scroll under"><table id="tbl-scattered"></table></div>
+      </figure>
+
+      <figure class="panel" id="p-rssi">
+        <figcaption>
+          <span class="title">RSSI</span>
+          <span class="sub">per chain · the only absolute amplitude anchor (|H| is AGC-relative)</span>
+          <span class="readout" id="r-rssi"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
       <figure class="panel" id="p-capture">
         <figcaption>
           <span class="title">Capture</span>
@@ -161,6 +188,21 @@
         </figcaption>
         <canvas></canvas>
       </figure>
+
+      <figure class="panel" id="p-node" data-help="csid's sampler attaches a node tick to the first record after it fires, so most records carry none; the values are the newest tick of each field. The NIC temperature is the radio's die, read from the firmware in whole degrees; the SoC temperature is the Pi's. They are not interchangeable: only the radio generates the CSI, and temperature orders phase drift. Throttle bits are the Raspberry Pi firmware's: under-voltage, frequency capped, throttled and soft temperature limit, now and since boot.">
+        <figcaption>
+          <span class="title">Node</span>
+          <span class="sub">radio and SoC temperature (°C) over the node ticks · throttling, spool, load</span>
+          <span class="readout" id="r-node"></span>
+        </figcaption>
+        <canvas></canvas>
+        <div class="scroll under"><table id="tbl-nodestate"></table></div>
+      </figure>
+
+      <div class="group-head" id="g-channel">
+        <h2>The channel</h2>
+        <p>scoped to one record class and one transmitter (see controls)</p>
+      </div>
 
       <figure class="panel span2 tall" id="p-waterfall" data-help="Colour is 20 log10 |H| relative to ADC units, not dBm. Gain control changes its level. Rows are displayed records, not uniform seconds; skipped packets are counted. Black seams mark a transport gap. Null tones contain no measured channel.">
         <figcaption>
@@ -190,6 +232,48 @@
         <canvas></canvas>
         <canvas class="legend"></canvas>
       </figure>
+
+      <figure class="panel" id="p-tones">
+        <figcaption>
+          <span class="title">Subcarrier time series</span>
+          <span class="sub">|H| in dB over the window, three subcarriers across the band</span>
+          <span class="readout" id="r-tones"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel" id="p-ratio" data-help="Divide simultaneous antenna channels to cancel their common phase rotation. Independent chain errors remain; dividing by a near-zero channel amplifies noise. A change is a link-change indicator, not an occupancy count.">
+        <figcaption>
+          <span class="title">CSI ratio</span>
+          <span class="sub">H_a/H_b — common phase errors cancel for simultaneous chains; weak denominators amplify noise</span>
+          <span class="readout" id="r-ratio"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel" id="p-tonestats">
+        <figcaption>
+          <span class="title">Subcarrier statistics</span>
+          <span class="sub">per-tone median and temporal spread — which tones carry information</span>
+          <span class="readout" id="r-tonestats"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel span2" id="p-bandplan">
+        <figcaption>
+          <span class="title">Band plan</span>
+          <span class="sub">where BLE's channels fall inside this capture's tone grid, over its own median |H(f)|</span>
+          <span class="readout" id="r-bandplan"></span>
+        </figcaption>
+        <canvas></canvas>
+        <p class="verdict" id="bandplan-note"></p>
+      </figure>
+
+      <div class="group-head" id="g-diag">
+        <h2>Signal diagnostics</h2>
+        <p>is this really CSI, and can its phase, delay and timing be trusted</p>
+      </div>
 
       <figure class="panel" id="p-phase" data-help="Raw phase includes carrier, sampling and packet-detection offsets. Sanitisation subtracts a fitted line; it also removes real linear channel phase. Never interpret that fit as time of flight. Grounding: Ma et al., WiFi Sensing with Channel State Information (ACM CSUR, 2020).">
         <figcaption>
@@ -227,24 +311,6 @@
         <canvas></canvas>
       </figure>
 
-      <figure class="panel" id="p-tones">
-        <figcaption>
-          <span class="title">Subcarrier time series</span>
-          <span class="sub">|H| in dB over the window, three subcarriers across the band</span>
-          <span class="readout" id="r-tones"></span>
-        </figcaption>
-        <canvas></canvas>
-      </figure>
-
-      <figure class="panel" id="p-rssi">
-        <figcaption>
-          <span class="title">RSSI</span>
-          <span class="sub">per chain · the only absolute amplitude anchor (|H| is AGC-relative)</span>
-          <span class="readout" id="r-rssi"></span>
-        </figcaption>
-        <canvas></canvas>
-      </figure>
-
       <figure class="panel" id="p-jitter" data-help="Arrival intervals use the 320 MHz FTM clock. A logarithmic axis shows both within-burst and between-burst spacing. Arrival CV is a diagnostic; it is not a calibrated confidence score.">
         <figcaption>
           <span class="title">Inter-arrival</span>
@@ -263,32 +329,18 @@
         <canvas></canvas>
       </figure>
 
-      <figure class="panel span2" id="p-bandplan">
-        <figcaption>
-          <span class="title">Band plan</span>
-          <span class="sub">where BLE's channels fall inside this capture's tone grid, over its own median |H(f)|</span>
-          <span class="readout" id="r-bandplan"></span>
-        </figcaption>
-        <canvas></canvas>
-        <p class="verdict" id="bandplan-note"></p>
-      </figure>
+      <div class="group-head" id="g-health">
+        <h2>What the radio delivered</h2>
+        <p>who sounds the channel, which labels the NIC attached, and whether the live path keeps up</p>
+      </div>
 
-      <figure class="panel" id="p-ratio" data-help="Divide simultaneous antenna channels to cancel their common phase rotation. Independent chain errors remain; dividing by a near-zero channel amplifies noise. A change is a link-change indicator, not an occupancy count.">
+      <figure class="panel" id="p-labels" data-help="Fields the AX210 and csid attach to every record, over the whole window and every transmitter. Loopback: a record without the firmware timer (mono_us) is this node's own transmission received back, an exact biconditional measured on 2,433 records. Bandwidth and antenna come from rate_n_flags. The csiq documentation says a receive record normally names no antenna, but a monad04 injector capture of 2026-12-03 named both antennas on all 256 records of one window: read the row as what the word says, not as which antenna sampled. A chain counts as measured unless it reported −127 dBm, the firmware's 'not available', in which case its CSI block is a stale copy and must be discarded. Sensing labels (TLV 0x30) are present only on 802.11bf-shaped sensing sessions; the peer lag uses the peer's clock, so it is a clock difference, not a propagation time.">
         <figcaption>
-          <span class="title">CSI ratio</span>
-          <span class="sub">H_a/H_b — common phase errors cancel for simultaneous chains; weak denominators amplify noise</span>
-          <span class="readout" id="r-ratio"></span>
+          <span class="title">Record labels</span>
+          <span class="sub">loopback, bandwidth, antenna, measured chains and 802.11bf sensing labels · whole channel</span>
+          <span class="readout" id="r-labels"></span>
         </figcaption>
-        <canvas></canvas>
-      </figure>
-
-      <figure class="panel" id="p-tonestats">
-        <figcaption>
-          <span class="title">Subcarrier statistics</span>
-          <span class="sub">per-tone median and temporal spread — which tones carry information</span>
-          <span class="readout" id="r-tonestats"></span>
-        </figcaption>
-        <canvas></canvas>
+        <div class="scroll"><table id="tbl-labels"></table></div>
       </figure>
 
       <figure class="panel" id="p-talkers">

@@ -117,6 +117,12 @@ pub struct Hub {
     /// instants. It is `None` when csiscope is watching a UDP stream from
     /// another host, where there is no local status file to read.
     pub capture: Option<Arc<crate::capture::CaptureStatus>>,
+    /// Scattered power per injector link, fed from every record at ingest. It
+    /// cannot read the ring: a 30-s block of a 250 Hz injector is 7,500
+    /// records, and the ring is shared with every other transmitter.
+    pub scattered: crate::scattered::Tracker,
+    /// The node's own state from the sparse `NodeState` ticks.
+    pub node: crate::node::NodeTrack,
 }
 
 impl Hub {
@@ -128,6 +134,8 @@ impl Hub {
             source,
             started: Instant::now(),
             capture: None,
+            scattered: Default::default(),
+            node: Default::default(),
         })
     }
 
@@ -144,6 +152,8 @@ impl Hub {
             source,
             started: Instant::now(),
             capture: Some(status),
+            scattered: Default::default(),
+            node: Default::default(),
         })
     }
 

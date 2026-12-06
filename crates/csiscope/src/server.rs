@@ -245,17 +245,22 @@ fn public_frame(bytes: &[u8]) -> Vec<u8> {
     }
     alias(&mut h["record"]["src_mac"], aliases);
     alias(&mut h["transmitter"]["selected"], aliases);
-    for key in ["talkers", "transmitter"] {
-        let rows = if key == "transmitter" {
-            &mut h[key]["available"]
-        } else {
-            &mut h[key]
+    for key in ["talkers", "transmitter", "scattered"] {
+        let rows = match key {
+            "transmitter" => &mut h[key]["available"],
+            "scattered" => &mut h[key]["links"],
+            _ => &mut h[key],
         };
         if let Some(rows) = rows.as_array_mut() {
             for row in rows {
                 alias(&mut row["mac"], aliases);
             }
         }
+    }
+    // A sensing setup's ids are the initiator's numbers. They identify a
+    // measurement session of a peer, which is not the public's to correlate.
+    for key in ["last_setup_id", "last_instance_id"] {
+        h["labels"]["sensing"][key] = serde_json::Value::Null;
     }
     let mut header = serde_json::to_vec(&h).unwrap();
     while (header.len() + 4) % 4 != 0 {
@@ -481,7 +486,10 @@ mod tests {
             "record": {"src_mac": "de:ad:be:ef:00:01"},
             "transmitter": {"selected": "de:ad:be:ef:00:01",
                 "available": [{"mac": "de:ad:be:ef:00:01"}]},
-            "talkers": [{"mac": "de:ad:be:ef:00:02"}], "n_f32": 2
+            "talkers": [{"mac": "de:ad:be:ef:00:02"}], "n_f32": 2,
+            "scattered": {"links": [{"mac": "de:ad:be:ef:00:01", "points": 3}]},
+            "labels": {"sensing": {"labelled": 4, "last_setup_id": 4242,
+                "last_instance_id": 1717171717}}
         }))
         .unwrap();
         while (h.len() + 4) % 4 != 0 {
@@ -503,6 +511,11 @@ mod tests {
         assert_eq!(v["record"]["src_mac"], v["transmitter"]["selected"]);
         assert_ne!(v["record"]["src_mac"], v["talkers"][0]["mac"]);
         assert_eq!(v["capture"]["records"], 42);
+        // One transmitter keeps one alias across the panels that name it.
+        assert_eq!(v["scattered"]["links"][0]["mac"], v["record"]["src_mac"]);
+        assert_eq!(v["scattered"]["links"][0]["points"], 3);
+        assert!(!text.contains("4242") && !text.contains("1717171717"));
+        assert_eq!(v["labels"]["sensing"]["labelled"], 4);
     }
 
     #[test]

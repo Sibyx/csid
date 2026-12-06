@@ -168,12 +168,41 @@ fn bench_doppler(c: &mut Criterion) {
     });
 }
 
+/// One 30-s scattered-power block at the fleet's 250 Hz illumination: 750
+/// frame pairs. It runs on its own thread once per block and link, not per
+/// frame, so the number to watch is its share of 30 s on the Pi.
+fn bench_scattered(c: &mut Criterion) {
+    use csiscope::scattered::{incoherent_share, subcarriers, CHAINS, TONES};
+    use rustfft::num_complex::Complex64;
+    let k = subcarriers();
+    let frame = |j: usize, noise: f64| -> [Complex64; CHAINS * TONES] {
+        let mut f = [Complex64::new(0.0, 0.0); CHAINS * TONES];
+        for (i, x) in f.iter_mut().enumerate() {
+            let t = k[i % TONES];
+            let st = Complex64::from_polar(900.0 + 40.0 * (i % 5) as f64, 0.21 * i as f64);
+            let df = Complex64::from_polar(120.0, 0.004 * j as f64 - 0.07 * t);
+            let nz = Complex64::new(noise * ((i * 7 + j * 13) % 11) as f64, 0.0);
+            *x = (st + df + nz) * Complex64::from_polar(1.0, 0.003 * j as f64 - 0.001 * t);
+        }
+        f
+    };
+    let h: Vec<_> = (0..750).map(|j| frame(2 * j, 3.0)).collect();
+    let h2: Vec<_> = (0..750).map(|j| frame(2 * j + 1, 3.0)).collect();
+    let mut g = c.benchmark_group("scattered");
+    g.sample_size(10);
+    g.bench_function("block/750", |b| {
+        b.iter(|| std::hint::black_box(incoherent_share(&h, &h2, &k, 30.0)));
+    });
+    g.finish();
+}
+
 criterion_group!(
     benches,
     bench_frame,
     bench_bundle,
     bench_amp_db,
     bench_cir,
-    bench_doppler
+    bench_doppler,
+    bench_scattered
 );
 criterion_main!(benches);

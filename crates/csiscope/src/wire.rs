@@ -522,9 +522,94 @@ pub struct WaterfallInfo {
     pub span_mhz: f64,
 }
 
+/// One injector link's scattered-power series (`scattered.rs`).
+///
+/// The series itself travels as f32 arrays (`sp_t`, `sp_v`, `sp_share`,
+/// `sp_state`), all links concatenated; `offset` and `points` locate this one.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct ScatteredLink {
+    pub mac: Mac,
+    pub offset: usize,
+    pub points: usize,
+    /// Frames of the block still open.
+    pub open_frames: u64,
+    /// The newest closed block, whatever it held.
+    pub last: Option<crate::scattered::Point>,
+    /// Median of `sp` over the shown history: the line the UI draws from.
+    pub median_sp: Option<f64>,
+}
+
+/// The thesis statistic, live.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct ScatteredInfo {
+    pub block_s: u64,
+    pub sub_s: f64,
+    pub step: u64,
+    pub min_frames: u64,
+    /// Unix seconds of the newest block start over all links: `sp_t` is
+    /// seconds before this.
+    pub t_end_s: u64,
+    pub links: Vec<ScatteredLink>,
+}
+
+/// The node's own state from the sparse `NodeState` ticks (`node.rs`).
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct NodeInfo {
+    pub ticks: u64,
+    pub soc_temp_c: Option<f64>,
+    pub nic_temp_c: Option<i32>,
+    pub throttle_flags: Option<u32>,
+    pub spool_free_bytes: Option<u64>,
+    pub load: Option<f64>,
+    /// Seconds between the newest tick and the newest record, per field
+    /// group; `None` when the field never arrived.
+    pub age_s: Option<f64>,
+    /// Number of history points in `node_t`, `node_nic_c`, `node_soc_c`.
+    pub history: usize,
+}
+
+/// Per-record labels the console used to drop: 802.11bf sensing labels,
+/// per-frame bandwidth and antenna selection, the measured chains, and the
+/// node's own transmissions looped back (`mono_us` absent).
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct FrameLabels {
+    /// Records counted: the whole channel in the window.
+    pub window: usize,
+    /// Records that are this node's own transmission looped back.
+    pub loopback: usize,
+    /// Records whose `rate_n_flags` carried a bandwidth and antenna word.
+    pub bw_known: usize,
+    pub bandwidth: CountMap<csiq::record::Bandwidth>,
+    /// Antenna mask named by the word: "A", "B", "AB" or "none".
+    pub antenna: CountMap<&'static str>,
+    /// Per RX chain, records whose chain reported a measurement (RSSI other
+    /// than −127 dBm, the firmware's "not available").
+    pub chain_measured: Vec<usize>,
+    pub sensing: SensingInfo,
+}
+
+/// 802.11bf-shaped sensing labels (TLV 0x30) in the window.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct SensingInfo {
+    pub labelled: usize,
+    pub kinds: CountMap<&'static str>,
+    pub setups: usize,
+    /// The newest label: setup and instance ids are the initiator's numbers.
+    pub last_kind: Option<&'static str>,
+    pub last_setup_id: Option<u16>,
+    pub last_instance_id: Option<u64>,
+    pub last_offset_us: Option<i32>,
+    /// Peer send time minus this node's record time, milliseconds; the
+    /// peer's clock, so a clock difference, not a propagation time.
+    pub last_peer_lag_ms: Option<f64>,
+}
+
 /// Everything in the header that does not depend on which client is asking.
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct SharedHeader {
+    pub scattered: ScatteredInfo,
+    pub node: NodeInfo,
+    pub labels: FrameLabels,
     pub waterfall: WaterfallInfo,
     pub class: ClassInfo,
     pub transmitter: TransmitterInfo,

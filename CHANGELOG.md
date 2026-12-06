@@ -16,6 +16,46 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+csiscope only. No CSIQ, sidecar or `csid` behaviour changes, so a capture made
+under this build is indistinguishable from 0.8.0 in the archive.
+
+### Added
+
+- **csiscope: scattered power per injector link, live** (`scattered.rs`). The
+  statistic the thesis estimator reads, ported from
+  `monad_knowledge/csi/scattered.py` with the 30-s block recipe of the thesis
+  series: injector frames only (`02:6d:6f:6e:*`, legacy 52-tone, two chains),
+  the four lowest tones dropped, every 10th frame with its next one, state
+  selection, alignment, noise from the pairs, incoherent share in 10-s and
+  30-s sub-blocks, times the mean RSSI. Fed from the ingest thread, reduced on
+  its own thread when a block closes, six hours kept per link. Parity with the
+  package is a test on a fixture the package computed
+  (`tests/fixtures/scattered-parity.json`). One 750-pair block costs 184 ms on
+  an Apple-silicon Mac (`cargo bench -p csiscope -- scattered/`); not yet
+  measured on a Pi 5.
+- **csiscope: node state** (`node.rs`). The sparse `NodeState` ticks (radio and
+  SoC temperature, throttle bits, spool, load) were in every live datagram and
+  never shown. The Node panel plots both temperatures and decodes the throttle
+  bits; the strip shows the radio's temperature.
+- **csiscope: record labels.** Looped-back own transmissions (`mono_us`
+  absent), the `rate_n_flags` bandwidth and antenna words, the measured chains
+  (RSSI other than −127 dBm) and the 802.11bf sensing labels (TLV `0x30`),
+  counted over the window. The public view removes the sensing setup and
+  instance ids and aliases the link MACs like every other MAC.
+- **csiscope: the page in four labelled groups** — device-free estimate, the
+  channel, signal diagnostics, what the radio delivered — with two new strip
+  tiles (links with a value, radio temperature).
+
+### Fixed
+
+- **csiscope: the talker table's `capture` button threw on every click.** It
+  called `pinMacFilter`, which went with the console's write surface. The
+  button is removed; what the radio records is `csid`'s configuration.
+- **`docs/dashboard.md` described a console that no longer exists**: a Config
+  tab that wrote files and drove `systemctl`, a Sessions tab, a working
+  `--read-only` and a loopback-only fleet. Rewritten against `server.rs`, with
+  the intranet path through the control host.
+
 ## [0.8.0] - 2026-12-03
 
 No sidecar field changes meaning and no schema identifier bumps; the new field
