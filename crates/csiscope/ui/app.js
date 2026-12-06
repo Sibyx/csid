@@ -1465,11 +1465,12 @@ function renderNode(f) {
   const n = h.node;
   if (!n || !n.ticks || !a.node_t || !a.node_t.length) {
     p.begin({ x0: -10, x1: 0, y0: 30, y1: 70, xticks: 5, yticks: 2 });
-    p.note('no node tick in the stream since csiscope started', 'tl');
+    p.note('no node tick: csid writes node state to the session summary only', 'tl');
     p.end();
     readout('r-node', '<span class="dim">no tick</span>',
-      'csid attaches node state (temperatures, throttling, spool, load) to one ' +
-      'record when its sampler fires. None has arrived on this stream yet.');
+      'CSIQ records can carry node state (temperatures, throttling, spool, load), ' +
+      'and this panel reads it. csid 0.8.1 samples node state into the session ' +
+      'summary only and writes no record\'s node field, so nothing arrives here.');
     $('tbl-nodestate').innerHTML = '';
     return;
   }

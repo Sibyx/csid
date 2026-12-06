@@ -188,7 +188,7 @@ mean those frames are never recorded — the opposite of what the console does.
 | Panel | What it shows | Grounding |
 |---|---|---|
 | **Scattered power per link** | `ln`(incoherent share × received power) per 30-s block, per injector link | `monad_knowledge.csi.scattered`; Patwari & Wilson 2011 and Wilson & Patwari 2011 (static against affected multipath power) |
-| **Node** | radio (NIC) and SoC temperature over the node ticks, throttle bits, spool, load | `csiq::NodeState` — temperature orders phase drift; only the radio generates the CSI |
+| **Node** | radio (NIC) and SoC temperature over the node ticks, throttle bits, spool, load — empty until `csid` attaches node state to records; today it writes it to the session summary only | `csiq::NodeState` — temperature orders phase drift; only the radio generates the CSI |
 | **Record labels** | looped-back own transmissions, bandwidth and antenna words, measured chains, 802.11bf sensing labels | `CsiRecord::mono_us`, `bw_antsel`, `RSSI_NO_MEASUREMENT`, TLV `0x30` |
 | **Capture** | yield, run id, tuned channel, commanded interval, BLE | `csid`'s own status document — the half the live stream cannot report |
 | **Metronome** | delivered against commanded, inter-arrival as slot multiples | measured: 61.3 Hz against a commanded 100 Hz on 2.4 GHz, 99.4 Hz on 5 GHz |
@@ -323,7 +323,7 @@ the team reaches the consoles through ccx33. `roles/intranet` in monad-knowledge
 serves `http://ccx33.monad.tailnet:8097/` (and `csiscope.monad.internal`): the
 root lists the nodes, and `/<node>/` proxies to that node's `/public/` view on
 its tailnet `:8088`. nginx resolves the node name per request through
-tailscaled's resolver, so a node that is off the tailnet answers 502 on its own
+tailscaled's resolver, so a node that is off the tailnet answers 504 on its own
 path and cannot fail the reload. Access is the grantable `csiscope` service in
 `infra/access/services.yml`; granting port 8097 grants no node address.
 

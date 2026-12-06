@@ -36,12 +36,17 @@ fleet ran `143b489` (these csiscope changes, still stamped 0.8.0) from 6 Dec.
   its own thread when a block closes, six hours kept per link. Parity with the
   package is a test on a fixture the package computed
   (`tests/fixtures/scattered-parity.json`). One 750-pair block costs 184 ms on
-  an Apple-silicon Mac (`cargo bench -p csiscope -- scattered/`); not yet
-  measured on a Pi 5.
-- **csiscope: node state** (`node.rs`). The sparse `NodeState` ticks (radio and
-  SoC temperature, throttle bits, spool, load) were in every live datagram and
-  never shown. The Node panel plots both temperatures and decodes the throttle
-  bits; the strip shows the radio's temperature.
+  an Apple-silicon Mac (`cargo bench -p csiscope -- scattered/`) and 457 ms on
+  monad04 (one block, 7,424 frames, 2026-12-06 21:38 UTC, read from the panel's
+  `cost` column): about 1.5 % of one core per link.
+- **csiscope: node state** (`node.rs`). A reader for the `NodeState` field of
+  CSIQ records (radio and SoC temperature, throttle bits, spool, load): a plot
+  of both temperatures, the throttle bits decoded, the radio's temperature on
+  the strip. **Corrected 2026-12-06:** this entry first said the ticks were in
+  every live datagram. They are not. `csid` samples node state into the
+  session summary only (`engine.rs`, `node_sampler`) and writes no record's
+  `node` field, so the panel stays at "no tick" until `csid` attaches its
+  readings to records.
 - **csiscope: record labels.** Looped-back own transmissions (`mono_us`
   absent), the `rate_n_flags` bandwidth and antenna words, the measured chains
   (RSSI other than −127 dBm) and the 802.11bf sensing labels (TLV `0x30`),
