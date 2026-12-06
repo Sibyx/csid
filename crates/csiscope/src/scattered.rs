@@ -717,14 +717,17 @@ mod tests {
         for (i, x) in f.iter_mut().enumerate() {
             *x = C::from_polar(1000.0 + 37.0 * (i % 7) as f64, 0.3 * i as f64);
         }
-        // A per-frame phase and slope, which the alignment must remove.
+        // A per-frame phase and slope, which the alignment must remove. The
+        // slope spread (0.199) stays inside the alignment grid (±0.25) from
+        // any frame: every medoid candidate ties here, so libm rounding picks
+        // one, and a wider ramp drops the far frames on some platforms.
         let h: Vec<[C; FRAME]> = (0..200)
             .map(|j| {
                 let mut g = f;
                 for c in 0..CHAINS {
                     for t in 0..TONES {
                         g[c * TONES + t] *=
-                            C::from_polar(1.0, 0.01 * j as f64 - 0.002 * j as f64 * k[t]);
+                            C::from_polar(1.0, 0.01 * j as f64 - 0.001 * j as f64 * k[t]);
                     }
                 }
                 g
