@@ -16,6 +16,26 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+The live stream changes; the files do not. `capture.raw`, the exported
+`.csiq`, the sidecar (node state stays in `summary.node_state`) and every schema
+identifier are unchanged, so the archive cannot tell a session captured under
+this build from 0.8.1 except by `csid_version` — which is the argument for
+releasing it under its own number.
+
+### Added
+
+- **Live records carry node state** (`nodestate::Pending`). The supervisor
+  loop's node reading (SoC and radio temperature, throttle bits, spool free
+  bytes, load; once per `export.node_state_seconds`, default 60 s) is handed to
+  the next record the live publisher sends, as TLVs `0x40`–`0x44`. One reading
+  reaches one record; every other record pays one atomic load in the publisher
+  thread; the RX thread is untouched. The TLVs were allocated for this path
+  (`sidecar::NodeStateSample`) and nothing filled them, so csiscope's Node
+  panel, which reads `CsiRecord.node`, stayed at "no tick" on 0.8.1. The
+  stream uplink forwards the same records, so NATS listeners get the readings
+  too. Unit-tested hand-over and live-datagram round trip; not yet run on a
+  node.
+
 ## [0.8.1] - 2026-12-06
 
 A patch release: csiscope (scattered power, node state, record labels) and one

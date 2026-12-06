@@ -36,9 +36,58 @@
 //! absence, never a failure — the same rule the rest of csid follows.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use csiq::record::NodeState;
+
+/// The newest reading, waiting for the next LIVE record.
+///
+/// The file keeps node state in the session block (`sidecar::NodeStateSample`):
+/// the `.csiq` is derived from `capture.raw` at teardown, and a record stamped
+/// then would carry a fabricated instant. A live datagram is produced in the
+/// moment, so it can carry the reading directly — which is what TLVs
+/// `0x40`–`0x44` were allocated for and what nothing did through 0.8.1.
+///
+/// The supervisor loop [`put`](Pending::put)s a reading once per interval; the
+/// live publisher [`take`](Pending::take)s it onto the next record it
+/// publishes. One reading reaches one record. The publisher's per-record cost
+/// is one atomic load; the lock is taken only when a reading is waiting. The
+/// RX thread is not involved at all.
+#[derive(Default)]
+pub struct Pending {
+    ready: AtomicBool,
+    state: Mutex<NodeState>,
+}
+
+impl Pending {
+    /// Offer a reading. An empty one is ignored; a newer one replaces a reading
+    /// nobody took yet (a stream with no records for a minute loses the older).
+    pub fn put(&self, s: NodeState) {
+        if s.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.state.lock() {
+            *g = s;
+            self.ready.store(true, Ordering::Release);
+        }
+    }
+
+    /// The waiting reading, at most once per [`put`](Pending::put).
+    pub fn take(&self) -> Option<NodeState> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self.state.lock().ok()?;
+        // Under the lock, so a concurrent `put` cannot set the flag between the
+        // swap and the read and hand the same reading to two records.
+        if !self.ready.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(std::mem::take(&mut *g))
+    }
+}
 
 /// How often the sampler produces a reading.
 ///
@@ -167,6 +216,87 @@ mod tests {
             s.spool_free_bytes.is_none(),
             "a missing path has no free bytes"
         );
+    }
+
+    /// One reading reaches exactly one live record, and nothing reaches a
+    /// record when no reading is waiting.
+    #[test]
+    fn a_pending_reading_is_taken_once() {
+        let p = Pending::default();
+        assert!(p.take().is_none());
+        let s = NodeState {
+            temp_mc: Some(51_000),
+            nic_temp_c: Some(44),
+            ..NodeState::default()
+        };
+        p.put(s);
+        assert_eq!(p.take(), Some(s));
+        assert!(
+            p.take().is_none(),
+            "the same reading must not reach two records"
+        );
+    }
+
+    /// An empty reading is not offered, and a newer reading replaces one that
+    /// no record has taken yet.
+    #[test]
+    fn an_empty_reading_is_not_offered_and_a_newer_one_wins() {
+        let p = Pending::default();
+        p.put(NodeState::default());
+        assert!(p.take().is_none());
+        let old = NodeState {
+            load_m: Some(100),
+            ..NodeState::default()
+        };
+        let new = NodeState {
+            load_m: Some(200),
+            ..NodeState::default()
+        };
+        p.put(old);
+        p.put(new);
+        assert_eq!(p.take(), Some(new));
+        assert!(p.take().is_none());
+    }
+
+    /// A reading attached to a record survives the live datagram encoding, so
+    /// csiscope (and the stream uplink) decode exactly what csid sampled.
+    #[test]
+    fn a_reading_survives_the_live_datagram() {
+        let p = Pending::default();
+        let s = NodeState {
+            temp_mc: Some(48_250),
+            throttle_flags: Some(0x5_0000),
+            spool_free_bytes: Some(18_100_000_000),
+            load_m: Some(1_250),
+            nic_temp_c: Some(47),
+        };
+        p.put(s);
+        let mut rec = csiq::CsiRecord {
+            ftm: 1,
+            us: 2,
+            unix_ts_ns: 3,
+            rnf: 1 << 8,
+            phy: None,
+            bw_antsel: None,
+            mono_us: Some(4),
+            vendor_hdr: None,
+            node: NodeState::default(),
+            sensing: None,
+            seq: 0,
+            nrx: 1,
+            ntx: 1,
+            ntone: 52,
+            rssi: vec![-60],
+            src_mac: [2, 0x6d, 0x6f, 0x6e, 0, 1],
+            channel: 48,
+            width: csiq::Width::Ht20,
+            iq: vec![1; 104],
+        };
+        if let Some(n) = p.take() {
+            rec.node = n;
+        }
+        let dg = csiq::live::decode(&csiq::live::encode(7, 9, &rec)).unwrap();
+        assert_eq!(dg.record.node, s);
     }
 
     /// Zero is a real load and a real temperature. `None` means not measured,

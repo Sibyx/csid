@@ -596,6 +596,10 @@ pub fn run_session(
     };
 
     // -- live publisher thread --------------------------------------------
+    // The supervisor loop's node readings, handed to the next live record
+    // (`nodestate::Pending`). The file keeps them in the session block instead.
+    let node_pending = Arc::new(crate::nodestate::Pending::default());
+    let live_node = node_pending.clone();
     let live_counters = counters.clone();
     let width = cfg.radio.width.to_csiq();
     let stream_cfg = cfg.stream.clone();
@@ -635,6 +639,11 @@ pub fn run_session(
                             rec.unix_ts_ns = msg.unix_ts_ns;
                         }
                         if let Some(s) = sink.as_mut() {
+                            // At most one record per reading carries it; every
+                            // other record pays one atomic load.
+                            if let Some(n) = live_node.take() {
+                                rec.node = n;
+                            }
                             s.publish(&rec);
                         }
                         if let Some(b) = burst.as_mut() {
@@ -797,6 +806,7 @@ pub fn run_session(
                     load_m: reading.load_m,
                     nic_temp_c: reading.nic_temp_c,
                 });
+                node_pending.put(reading);
             }
         }
 

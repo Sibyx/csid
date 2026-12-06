@@ -188,7 +188,7 @@ mean those frames are never recorded — the opposite of what the console does.
 | Panel | What it shows | Grounding |
 |---|---|---|
 | **Scattered power per link** | `ln`(incoherent share × received power) per 30-s block, per injector link | `monad_knowledge.csi.scattered`; Patwari & Wilson 2011 and Wilson & Patwari 2011 (static against affected multipath power) |
-| **Node** | radio (NIC) and SoC temperature over the node ticks, throttle bits, spool, load — empty until `csid` attaches node state to records; today it writes it to the session summary only | `csiq::NodeState` — temperature orders phase drift; only the radio generates the CSI |
+| **Node** | radio (NIC) and SoC temperature over the node ticks, throttle bits, spool, load — one tick per `export.node_state_seconds` (60 s) on the live stream; csid 0.8.1 and older kept node state in the session summary only, and the panel stays empty under them | `csiq::NodeState` — temperature orders phase drift; only the radio generates the CSI |
 | **Record labels** | looped-back own transmissions, bandwidth and antenna words, measured chains, 802.11bf sensing labels | `CsiRecord::mono_us`, `bw_antsel`, `RSSI_NO_MEASUREMENT`, TLV `0x30` |
 | **Capture** | yield, run id, tuned channel, commanded interval, BLE | `csid`'s own status document — the half the live stream cannot report |
 | **Metronome** | delivered against commanded, inter-arrival as slot multiples | measured: 61.3 Hz against a commanded 100 Hz on 2.4 GHz, 99.4 Hz on 5 GHz |
