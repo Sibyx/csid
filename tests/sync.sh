@@ -25,6 +25,9 @@
 #      CSID_SYNC_MAX_INFLIGHT starts, stays unmarked, and is counted in the gauge.
 #  11. Deleting the ledger file lets a quarantined directory ship again.
 #  12. A malformed attempt limit is rejected before anything runs.
+#  15. A segment directory with payload and no sidecar ships under its session's
+#      key once quiet and not live; one with no session sidecar is named and
+#      counted as skipped.
 #
 # Usage: tests/sync.sh   (bash 3.2+, jq)
 set -euo pipefail
@@ -374,6 +377,40 @@ set +e
 WITHHOLD=1 WAIT_HOURS=x run_sync "$S" "$TMP/w8.log"; rc=$?
 set -e
 if [[ $rc -eq 2 ]]; then pass "bad CSID_WITHHOLD_WAIT_HOURS exits 2"; else fail "bad wait should exit 2 (got $rc)"; fi
+
+echo "test 15: orphaned segments (payload, no sidecar) ship under their session's key"
+# monad09, 2026-12-06: raw-only `-segNNNN` directories from the October reboot
+# loop never shipped and never showed in a count.
+make_orphan() {
+    local d="$1" age="$2"
+    mkdir -p "$d"
+    printf '%*s' 1024 '' > "$d/capture.raw"
+    touch_ago "$d/capture.raw" "$age"
+}
+S="$TMP/o"; mkdir -p "$S"
+make_dir "$S/orph_20261028-115748" capturing 6000
+make_orphan "$S/orph_20261028-115748-seg0002" 6000
+make_orphan "$S/lone_20261028-120000-seg0001" 6000
+make_orphan "$S/young_20261028-115748-seg0003" 5
+make_dir "$S/young_20261028-115748" complete 6000
+make_dir "$S/livebase_20261206-180000" capturing 600
+make_orphan "$S/livebase_20261206-180000-seg0004" 600
+make_orphan "$S/notaseg_20261028-115748" 6000
+echo '{"session_id": "livebase_20261206-180000"}' > "$TMP/status-o.json"
+STATUS="$TMP/status-o.json" OUT="$TMP/o.out" run_sync "$S" "$TMP/o.log"
+if grep -q '^key=captures/v2/dt=2026-10-14/band=5/channel=48/width=HT20/role=observer/host=monadXX/run=r1/session=orph_20261028-115748/segment=0002/$' \
+        "$S/orph_20261028-115748-seg0002/.synced" 2>/dev/null; then
+    pass "orphan ships under its session's key, as segment 0002, and is marked"
+else
+    fail "orphan not shipped or wrong key ($(grep '^key=' "$S/orph_20261028-115748-seg0002/.synced" 2>/dev/null))"
+fi
+if [[ ! -f "$S/orph_20261028-115748-seg0002/metadata.json" ]]; then pass "no sidecar is invented for the orphan"; else fail "a sidecar was written into the orphan"; fi
+if copied lone_20261028-120000-seg0001 "$TMP/o.log"; then fail "orphan with no session sidecar shipped"; else pass "orphan with no session sidecar is not shipped"; fi
+if grep -q '^csid-sync: SKIP lone_20261028-120000-seg0001 ' "$TMP/o.out"; then pass "it is named and counted as skipped"; else fail "the lone orphan was skipped silently"; fi
+if copied young_20261028-115748-seg0003 "$TMP/o.log"; then fail "recently written orphan shipped"; else pass "recently written orphan waits"; fi
+if copied livebase_20261206-180000-seg0004 "$TMP/o.log"; then fail "orphan of the live session shipped"; else pass "orphan of the live session is not shipped"; fi
+if copied notaseg_20261028-115748 "$TMP/o.log"; then fail "a non-segment directory without a sidecar shipped"; else pass "a non-segment directory without a sidecar is left alone"; fi
+if grep -Eq '^csid-sync: [0-9]+ shipped \([0-9]+ never-closed, 1 orphaned segments\)' "$TMP/o.out"; then pass "the summary counts the orphan"; else fail "summary does not count the orphan ($(tail -n 1 "$TMP/o.out"))"; fi
 
 echo
 if [[ $fails -eq 0 ]]; then

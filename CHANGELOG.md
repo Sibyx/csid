@@ -16,8 +16,13 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
-csiscope only. No CSIQ, sidecar or `csid` behaviour changes, so a capture made
-under this build is indistinguishable from 0.8.0 in the archive.
+## [0.8.1] - 2026-12-06
+
+A patch release: csiscope (scattered power, node state, record labels) and one
+`csid-sync` fix. No CSIQ, sidecar, profile key or schema identifier changes, and
+no `csid` capture code changed since 0.8.0, so a capture made under this build
+is indistinguishable from 0.8.0 in the archive except for `csid_version`. The
+fleet ran `143b489` (these csiscope changes, still stamped 0.8.0) from 6 Dec.
 
 ### Added
 
@@ -55,6 +60,18 @@ under this build is indistinguishable from 0.8.0 in the archive.
   tab that wrote files and drove `systemctl`, a Sessions tab, a working
   `--read-only` and a loopback-only fleet. Rewritten against `server.rs`, with
   the intranet path through the control host.
+- **`csid-sync` ships orphaned segments.** A `-segNNNN` directory with payload
+  and no `metadata.json` was skipped without a word on every pass, so it never
+  reached the bucket and `csid-prune` (which reclaims only marked directories)
+  never freed it. On monad09 the September-October reboot loop left such
+  directories: one checked, `…20261028-115748-seg0002`, is absent from the
+  bucket while its seg0001 is there, and the node sat at the prune floor. Such
+  a directory now ships, once it is not the live session and has been quiet for
+  `CSID_SYNC_STALE_MINUTES`, under the v2 key its session's sidecar gives
+  (`…/session=<base>/segment=NNNN/`), and is marked. No sidecar is written into
+  it. A segment whose session has no sidecar is named on stderr and counted as
+  skipped. The summary line counts orphaned segments. `tests/sync.sh` test 15.
+  Script change only: it reaches a node with the next `--tags csid` deploy.
 
 ## [0.8.0] - 2026-12-03
 

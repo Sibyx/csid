@@ -319,17 +319,43 @@ skipped=0
 upgraded=0
 reshipped=0
 rescued=0
+orphans=0
 quarantined=0
 for dir in "$SPOOL"/*/; do
     [[ -d "$dir" ]] || continue
     dir="${dir%/}"
     session="$(basename "$dir")"
 
-    [[ -f "$dir/metadata.json" ]] || continue
+    # ORPHANED SEGMENTS (2026-12-06). A segment directory that holds payload but
+    # no sidecar was skipped here without a word, forever: on monad09 the
+    # September-October reboot loop left such `-segNNNN` directories (one checked,
+    # `monad09_explore-lib-ref-day-pm_20261028-115748-seg0002`: capture.raw only,
+    # its seg0001 in the bucket, it not), and the node sat at the prune floor
+    # because prune reclaims only what this script marked. The segment's facets
+    # are its session's: csid writes the session's own `started_at`, radio and
+    # run id into every segment sidecar, so the base session's sidecar gives the
+    # same v2 key a sealed segment would have had. Shipped once not live and quiet;
+    # the directory is left without a sidecar, as found.
+    meta_dir="$dir"
+    orphan=0
+    if [[ ! -f "$dir/metadata.json" ]]; then
+        base="${session%-seg[0-9][0-9][0-9][0-9]}"
+        [[ "$base" != "$session" ]] || continue
+        has_payload "$dir" || continue
+        if [[ ! -f "$SPOOL/$base/metadata.json" ]]; then
+            echo "csid-sync: SKIP $session (segment with no sidecar, and no sidecar for its session $base)" >&2
+            skipped=$((skipped + 1))
+            continue
+        fi
+        [[ -n "$live" && "$base" == "$live" ]] && continue
+        [[ -z "$(find "$dir" -maxdepth 1 -type f ! -name .synced -mmin "-${STALE_MINUTES}" -print -quit 2>/dev/null)" ]] || continue
+        meta_dir="$SPOOL/$base"
+        orphan=1
+    fi
     # Finished sessions ship at once. A never-closed one (rule 1 above) ships
     # when it is not the live session and has been quiet for STALE_MINUTES.
     never_closed=0
-    if ! grep -q '"status": *"\(complete\|stopped\|failed\)"' "$dir/metadata.json"; then
+    if [[ $orphan -eq 0 ]] && ! grep -q '"status": *"\(complete\|stopped\|failed\)"' "$dir/metadata.json"; then
         grep -q '"status": *"capturing"' "$dir/metadata.json" || continue
         [[ -n "$live" && "${session%-seg[0-9][0-9][0-9][0-9]}" == "$live" ]] && continue
         [[ -z "$(find "$dir" -maxdepth 1 -type f ! -name .synced -mmin "-${STALE_MINUTES}" -print -quit 2>/dev/null)" ]] || continue
@@ -376,7 +402,7 @@ for dir in "$SPOOL"/*/; do
         continue
     fi
 
-    if ! key="$(v2_key "$dir" "$session")"; then
+    if ! key="$(v2_key "$meta_dir" "$session")"; then
         # Unshippable, and NOT a failure: retrying cannot fix a sidecar with no
         # start date, so counting it as failed would make the timer red forever.
         echo "csid-sync: SKIP $session (no started_at in metadata.json)" >&2
@@ -425,7 +451,9 @@ for dir in "$SPOOL"/*/; do
         continue
     fi
     draw_bwlimit
-    if [[ $never_closed -eq 1 ]]; then
+    if [[ $orphan -eq 1 ]]; then
+        echo "csid-sync: shipping orphaned segment $session -> $dest (no sidecar; key from $(basename "$meta_dir"))$BW_NOTE"
+    elif [[ $never_closed -eq 1 ]]; then
         echo "csid-sync: shipping never-closed $session -> $dest (sidecar left at capturing)$BW_NOTE"
     else
         echo "csid-sync: shipping $session -> $dest$BW_NOTE"
@@ -441,6 +469,7 @@ for dir in "$SPOOL"/*/; do
         echo "csid-sync: shipped $session in $((SECONDS - t_copy)) s"
         shipped=$((shipped + 1))
         [[ $never_closed -eq 1 ]] && rescued=$((rescued + 1))
+        [[ $orphan -eq 1 ]] && orphans=$((orphans + 1))
     else
         # Leave it unmarked; the timer retries on the next pass.
         end_copy "$session"
@@ -453,5 +482,5 @@ write_gauge "$quarantined"
 # A quarantined directory does not fail the unit, for the same reason as SKIP
 # above: retrying cannot help, so a red timer would mean nothing. The gauge and
 # the QUARANTINED line are how it is seen.
-echo "csid-sync: $shipped shipped ($rescued never-closed), $reshipped re-shipped, $failed failed, $skipped skipped, $quarantined quarantined, $upgraded marker(s) upgraded"
+echo "csid-sync: $shipped shipped ($rescued never-closed, $orphans orphaned segments), $reshipped re-shipped, $failed failed, $skipped skipped, $quarantined quarantined, $upgraded marker(s) upgraded"
 [[ $failed -eq 0 ]]
