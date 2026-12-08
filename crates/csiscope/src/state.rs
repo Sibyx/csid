@@ -123,6 +123,17 @@ pub struct Hub {
     pub scattered: crate::scattered::Tracker,
     /// The node's own state from the sparse `NodeState` ticks.
     pub node: crate::node::NodeTrack,
+    /// Signal strength per transmitter and receive chain over the last hour.
+    pub surround: crate::surround::Surround,
+    /// Channel occupancy per minute, from csid's airtime file. Empty unless
+    /// `airtime::spawn` runs and the file exists.
+    pub airtime: crate::airtime::Airtime,
+    /// The radio as the host sees it, from the fleet's NIC telemetry file.
+    /// Empty unless `nicfile::spawn` runs and the file exists.
+    pub nic: crate::nicfile::NicFile,
+    /// Bluetooth devices in range, from the live summary of csid's continuous
+    /// scan. Empty unless `blefile::spawn` runs and the file exists.
+    pub ble: crate::blefile::BleFile,
 }
 
 impl Hub {
@@ -136,6 +147,10 @@ impl Hub {
             capture: None,
             scattered: Default::default(),
             node: Default::default(),
+            surround: Default::default(),
+            airtime: Default::default(),
+            nic: Default::default(),
+            ble: Default::default(),
         })
     }
 
@@ -154,6 +169,10 @@ impl Hub {
             capture: Some(status),
             scattered: Default::default(),
             node: Default::default(),
+            surround: Default::default(),
+            airtime: Default::default(),
+            nic: Default::default(),
+            ble: Default::default(),
         })
     }
 

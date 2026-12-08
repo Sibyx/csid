@@ -1172,7 +1172,18 @@ pub struct IntervalStats {
     interval: std::collections::HashSet<String>,
     total: std::collections::HashSet<String>,
     rssi: Vec<i8>,
+    /// Strongest RSSI of each pseudonym in the interval, for the live
+    /// histogram (`ble_live`). Per pseudonym and not per advertisement, or one
+    /// talkative device would draw the whole picture.
+    strongest: std::collections::HashMap<String, i8>,
 }
+
+/// Lower edge of the first bin of [`IntervalStats::histogram`], dBm.
+pub const HIST_LO_DBM: i32 = -100;
+/// Bin width of the histogram, dB.
+pub const HIST_STEP_DB: i32 = 5;
+/// Bins: −100 dBm to −30 dBm. A reading outside the range goes to the end bin.
+pub const HIST_BINS: usize = 14;
 
 /// One heartbeat's worth of [`IntervalStats`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1194,7 +1205,26 @@ impl IntervalStats {
         }
         if let Some(r) = obs.rssi_dbm {
             self.rssi.push(r);
+            match self.strongest.get_mut(&obs.device_hash) {
+                Some(best) => *best = (*best).max(r),
+                None => {
+                    self.strongest.insert(obs.device_hash.clone(), r);
+                }
+            }
         }
+    }
+
+    /// Pseudonyms of the interval by their strongest RSSI, in
+    /// [`HIST_STEP_DB`]-wide bins from [`HIST_LO_DBM`]. Call it BEFORE
+    /// [`IntervalStats::take`], which starts the next interval. A pseudonym
+    /// with no RSSI at all is in `devices` and in no bin.
+    pub fn histogram(&self) -> [u32; HIST_BINS] {
+        let mut bins = [0u32; HIST_BINS];
+        for &r in self.strongest.values() {
+            let i = (i32::from(r) - HIST_LO_DBM).div_euclid(HIST_STEP_DB);
+            bins[i.clamp(0, HIST_BINS as i32 - 1) as usize] += 1;
+        }
+        bins
     }
 
     /// Report the interval and start the next one. The cumulative set is kept.
@@ -1213,6 +1243,7 @@ impl IntervalStats {
         };
         self.interval.clear();
         self.rssi.clear();
+        self.strongest.clear();
         snap
     }
 
@@ -1222,6 +1253,7 @@ impl IntervalStats {
         self.interval.clear();
         self.total.clear();
         self.rssi.clear();
+        self.strongest.clear();
     }
 }
 
@@ -1709,6 +1741,34 @@ mod tests {
         let mut pkt = vec![0x04u8, 0x3E, params.len() as u8];
         pkt.extend_from_slice(&params);
         pkt
+    }
+
+    #[test]
+    fn the_histogram_counts_each_label_once_at_its_strongest_reading() {
+        let hasher = DeviceHasher::with_salt([7u8; 32], 8);
+        let adv = |last: u8, rssi: i8| RawAdv {
+            event_type: 0,
+            addr_type: 1,
+            addr: [1, 2, 3, 4, 5, last],
+            rssi,
+            data: vec![],
+        };
+        let mut stats = IntervalStats::default();
+        // Device 1 is heard three times; only its strongest reading counts.
+        for (last, rssi) in [(1, -72), (1, -61), (1, -90), (2, -100), (3, -20), (4, -120)] {
+            stats.note(&hasher.observe(&adv(last, rssi), 0, None));
+        }
+        // A label with no RSSI is a device and is in no bin.
+        stats.note(&hasher.observe(&adv(5, RSSI_UNAVAILABLE), 0, None));
+        let h = stats.histogram();
+        assert_eq!(h.iter().sum::<u32>(), 4);
+        // −61 dBm is in the bin [−65, −60): index (−61 + 100) / 5 = 7.
+        assert_eq!(h[7], 1);
+        // −100 opens the first bin, −120 clamps into it, −20 clamps into the last.
+        assert_eq!(h[0], 2);
+        assert_eq!(h[HIST_BINS - 1], 1);
+        assert_eq!(stats.take().devices, 5);
+        assert_eq!(stats.histogram(), [0; HIST_BINS], "take starts a new interval");
     }
 
     #[test]

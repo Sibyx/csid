@@ -76,8 +76,65 @@ export class Panel {
   constructor(canvas) {
     this.c = canvas;
     this.ctx = canvas.getContext('2d');
-    this.pad = { l: 48, r: 12, t: 10, b: 20 };
+    // The top and bottom margins hold the axis titles (`note`), so a title
+    // never lies on the data. Before 2026-12-07 they were drawn inside the
+    // plot area, over the RSSI lines and the metronome bars.
+    this.pad = { l: 48, r: 12, t: 19, b: 31 };
     this.clipped = false;
+    this.notes = [];
+    this.o = null;
+    canvas.addEventListener('mousemove', (e) => this.hover(e.offsetX, e.offsetY));
+    canvas.addEventListener('mouseleave', () => this.hover(null));
+  }
+
+  /**
+   * Show the axis values under the pointer, on an overlay canvas.
+   *
+   * The overlay is drawn at once, apart from the plot, so the readout follows
+   * the pointer at the display rate and not at the frame rate of the data. The
+   * values are the position of the pointer on the axes of the last frame drawn.
+   * They are not the nearest data point.
+   */
+  hover(x, y) {
+    const o = this.o;
+    if (!this.overlay) {
+      if (x === null) return;
+      this.overlay = document.createElement('canvas');
+      this.overlay.className = 'hover';
+      this.c.parentElement.appendChild(this.overlay);
+    }
+    const ov = this.overlay;
+    const dpr = window.devicePixelRatio || 1;
+    ov.style.left = `${this.c.offsetLeft}px`;
+    ov.style.top = `${this.c.offsetTop}px`;
+    ov.style.width = `${this.c.clientWidth}px`;
+    ov.style.height = `${this.c.clientHeight}px`;
+    ov.width = Math.round(this.c.clientWidth * dpr);
+    ov.height = Math.round(this.c.clientHeight * dpr);
+    const P = this.pad;
+    if (x === null || !o || x < P.l || x > this.w - P.r || y < P.t || y > this.h - P.b) return;
+    const ctx = ov.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.strokeStyle = MUTED;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + 0.5, P.t); ctx.lineTo(Math.round(x) + 0.5, this.h - P.b);
+    ctx.moveTo(P.l, Math.round(y) + 0.5); ctx.lineTo(this.w - P.r, Math.round(y) + 0.5);
+    ctx.stroke();
+    const vx = this.x0 + ((x - P.l) / (this.w - P.l - P.r)) * (this.x1 - this.x0);
+    const vy = this.y0 + (1 - (y - P.t) / (this.h - P.t - P.b)) * (this.y1 - this.y0);
+    const label = `x ${o.xfmt(vx)}   y ${o.yfmt(vy)}`;
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textBaseline = 'middle';
+    const tw = ctx.measureText(label).width + 8;
+    const lx = x + 8 + tw > this.w - P.r ? x - 8 - tw : x + 8;
+    const ly = y - 20 < P.t ? y + 8 : y - 20;
+    ctx.fillStyle = 'rgba(5,7,10,.9)';
+    ctx.fillRect(lx, ly, tw, 14);
+    ctx.fillStyle = INK;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, lx + 4, ly + 7);
   }
 
   /** Resize to the element's CSS box at the display's pixel ratio. */
@@ -107,6 +164,7 @@ export class Panel {
     if (!(this.x1 > this.x0)) this.x1 = this.x0 + 1;
     if (!(this.y1 > this.y0)) this.y1 = this.y0 + 1;
 
+    this.notes.length = 0;
     ctx.clearRect(0, 0, this.w, this.h);
     ctx.save();
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -132,7 +190,7 @@ export class Panel {
     for (let i = 0; i <= this.o.xticks; i++) {
       const v = this.x0 + (this.x1 - this.x0) * (i / this.o.xticks);
       const x = Math.round(this.px(v)) + 0.5;
-      ctx.fillText(this.o.xfmt(v), x, this.h - P.b / 2);
+      ctx.fillText(this.o.xfmt(v), x, this.h - P.b + 9);
     }
 
     // Left and bottom spines only.
@@ -151,8 +209,18 @@ export class Panel {
 
   /** Finish a frame (releases the clip and the saved state). */
   end() {
-    if (this.clipped) { this.ctx.restore(); this.clipped = false; }
-    this.ctx.restore();
+    const { ctx } = this;
+    if (this.clipped) { ctx.restore(); this.clipped = false; }
+    // Titles go in the margins, outside the clip: top ones above the plot,
+    // bottom ones under the tick labels.
+    for (const { text, corner, color } of this.notes) {
+      const top = corner[0] === 't';
+      const right = corner[1] === 'r';
+      ctx.fillStyle = color;
+      ctx.textAlign = right ? 'right' : 'left';
+      ctx.fillText(text, right ? this.w - this.pad.r : this.pad.l, top ? 8 : this.h - 6);
+    }
+    ctx.restore();
   }
 
   px(v) {
@@ -248,16 +316,12 @@ export class Panel {
     }
   }
 
-  /** Corner annotation in pixel space (legends, units, live readouts). */
+  /**
+   * Axis title or unit, in the margin at one corner ('tl', 'tr', 'bl', 'br').
+   * Drawn by `end`, outside the plot area. Two notes on one corner overlap.
+   */
   note(text, corner = 'tr', color = MUTED) {
-    const { ctx } = this;
-    ctx.fillStyle = color;
-    const top = corner[0] === 't';
-    const right = corner[1] === 'r';
-    ctx.textAlign = right ? 'right' : 'left';
-    ctx.fillText(text,
-      right ? this.w - this.pad.r - 2 : this.pad.l + 4,
-      top ? this.pad.t + 6 : this.h - this.pad.b - 8);
+    this.notes.push({ text, corner, color });
   }
 }
 
@@ -298,6 +362,37 @@ export class Heatmap {
     this.filled = 0;
     this.lut = ramp('viridis');
     this.rampName = 'viridis';
+    // Lines waiting for their release time (see `enqueue`).
+    this.queue = [];
+  }
+
+  /**
+   * Hold one line until `at` (a `performance.now()` time), then append it.
+   *
+   * Frames reach the browser in bursts, and a frame carries tens of rows.
+   * Appending them on arrival makes the image jump and then stand still.
+   * Releasing each line at its own time makes the scroll rate equal to the
+   * record rate. `bytes` may be a view over the received frame.
+   */
+  enqueue(bytes, bins, at) {
+    this.queue.push({ bytes, bins, at });
+  }
+
+  /**
+   * Append every queued line that is due. Returns how many were appended.
+   *
+   * A backlog longer than `maxHeld` lines is released at once: a display that
+   * falls behind must catch up, not replay the past in slow motion.
+   */
+  advance(now, maxHeld = 1200) {
+    const q = this.queue;
+    let n = 0;
+    while (n < q.length && (q[n].at <= now || q.length - n > maxHeld)) {
+      this.push(q[n].bytes, 1, q[n].bins);
+      n++;
+    }
+    if (n) q.splice(0, n);
+    return n;
   }
 
   setRamp(name) {
@@ -355,8 +450,15 @@ export class Heatmap {
     else this.bctx.putImageData(this.line, slot, 0);
   }
 
-  /** Blit the buffer so the newest line sits at the leading edge. */
-  render() {
+  /**
+   * Blit the buffer so the newest line sits at the leading edge.
+   *
+   * `shift` (0 to 1, in lines) moves the image back towards where it was
+   * before the newest line arrived. The caller lowers it to 0 over the time
+   * to the next line, so a slow image (one column per frame) slides instead
+   * of stepping. The strip it uncovers at the old edge is under one line.
+   */
+  render(shift = 0) {
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(40, this.c.clientWidth);
     const h = Math.max(30, this.c.clientHeight);
@@ -380,7 +482,7 @@ export class Heatmap {
       // The circular buffer is chronological, oldest first. Flip that order
       // vertically so the most recent row really is at the top.
       ctx.save();
-      ctx.translate(0, H);
+      ctx.translate(0, H - shift * (H / this.depth));
       ctx.scale(1, -1);
       const th = Math.round((tail / this.depth) * H);
       ctx.drawImage(this.buf, 0, this.cursor, this.bins, tail, 0, 0, W, th);
@@ -391,14 +493,16 @@ export class Heatmap {
     } else {
       // Newest at the right.
       const tw = Math.round((tail / this.depth) * W);
-      ctx.drawImage(this.buf, this.cursor, 0, tail, this.bins, 0, 0, tw, H);
+      const dx = shift * (W / this.depth);
+      ctx.drawImage(this.buf, this.cursor, 0, tail, this.bins, dx, 0, tw, H);
       if (this.cursor > 0) {
-        ctx.drawImage(this.buf, 0, 0, this.cursor, this.bins, tw, 0, W - tw, H);
+        ctx.drawImage(this.buf, 0, 0, this.cursor, this.bins, tw + dx, 0, W - tw, H);
       }
     }
   }
 
   clear() {
+    this.queue.length = 0;
     if (!this.bctx) return;
     this.bctx.fillStyle = '#05070a';
     this.bctx.fillRect(0, 0, this.buf.width, this.buf.height);
@@ -426,6 +530,11 @@ export function drawRampLegend(canvas, lutName, lo, hi, unit) {
   const lut = ramp(lutName);
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(40, canvas.clientWidth), h = Math.max(12, canvas.clientHeight);
+  // Assigning `canvas.width` reallocates the bitmap, and a legend changes only
+  // with its ramp, its limits or its size. Redraw it then, not on every frame.
+  const key = `${lutName}|${lo}|${hi}|${unit}|${w}|${h}|${dpr}`;
+  if (canvas.dataset.drawn === key) return;
+  canvas.dataset.drawn = key;
   canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

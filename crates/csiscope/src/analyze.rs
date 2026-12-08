@@ -105,6 +105,8 @@ struct Scratch {
 
     census: Census,
     section: F32Section,
+    /// Arrays that change once per scattered-power block, not once per frame.
+    slow: F32Section,
     header: SharedHeader,
     /// One planner for the impulse response and one for the Doppler column, so
     /// the two can run on different threads without sharing mutable state.
@@ -275,6 +277,7 @@ impl Analysis {
         let window_len = sc.window.len();
 
         sc.section.clear();
+        sc.slow.clear();
 
         // -- the selected chain, right now ---------------------------------
         dsp::chain_into(rec, chain_idx, &mut sc.h);
@@ -660,13 +663,40 @@ impl Analysis {
         // scattered-power links are the injector's records whatever the
         // operator selected, the node state is the node's, and the labels
         // describe what the radio delivered on the whole channel.
-        let scattered = scattered_info(hub, &mut sc.section);
+        let scattered = scattered_info(hub, &mut sc.slow);
         let newest_ns = sc.all.last().map_or(0, |smp| smp.rec.unix_ts_ns);
+        let surround = surround_info(hub, newest_ns, &mut sc.slow);
+        let occupancy = occupancy_info(hub, &mut sc.slow);
         let node = node_info(hub, newest_ns, &mut sc.section);
         let labels = frame_labels(&sc.all);
 
         let h = &mut sc.header;
         h.scattered = scattered;
+        h.surround = surround;
+        h.occupancy = occupancy;
+        h.ble_live = match hub.ble.get() {
+            Some((s, age)) => crate::wire::BleLiveInfo {
+                available: true,
+                stale: age > crate::blefile::STALE_AFTER_S,
+                age_s: Some(age),
+                devices: s.devices,
+                interval_s: s.interval_s,
+                rssi_median_dbm: s.rssi_median_dbm,
+                rate_hz: s.rate_hz,
+                hist_lo_dbm: s.hist_lo_dbm,
+                hist_step_db: s.hist_step_db,
+                hist: s.hist,
+            },
+            None => Default::default(),
+        };
+        h.nic = {
+            let s = hub.nic.snapshot();
+            crate::wire::NicInfo {
+                available: s.reading.is_some(),
+                file_age_s: s.file_age_s,
+                reading: s.reading.unwrap_or_default(),
+            }
+        };
         h.node = node;
         h.labels = labels;
         h.waterfall.scope = if all_scope { "all" } else { "class" };
@@ -852,10 +882,31 @@ impl Analysis {
         h.f32 = sc.section.map().clone();
         h.n_f32 = sc.section.len();
 
+        // The revision is a hash of the slow bytes and their layout, so it
+        // moves exactly when a client's cached copy stops being right. Kept
+        // to 53 bits: the browser reads it as a JSON number.
+        let slow_rev = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            sc.slow.bytes().hash(&mut hasher);
+            h.scattered.links.len().hash(&mut hasher);
+            for l in &h.scattered.links {
+                (l.offset, l.points).hash(&mut hasher);
+            }
+            for l in &h.surround.links {
+                (l.mac.0, l.offset, l.points).hash(&mut hasher);
+            }
+            hasher.finish() >> 11
+        };
+
         Some(SharedFrame {
             header_body: crate::wire::shared_body(h),
             f32_bytes: sc.section.bytes().to_vec(),
             n_f32: sc.section.len(),
+            slow_f32: sc.slow.bytes().to_vec(),
+            slow_map: sc.slow.map().clone(),
+            slow_n: sc.slow.len(),
+            slow_rev,
             plan: WaterfallPlan {
                 all_scope,
                 bins: wf_bins,
@@ -919,6 +970,8 @@ pub struct ClientView {
     row: Vec<f32>,
     amp: Vec<f32>,
     out: Vec<u8>,
+    /// Revision of the slow section this client already holds, if any.
+    slow_sent: Option<u64>,
 }
 
 impl ClientView {
@@ -931,6 +984,7 @@ impl ClientView {
             row: Vec::new(),
             amp: Vec::new(),
             out: Vec::new(),
+            slow_sent: None,
         }
     }
 
@@ -1044,8 +1098,18 @@ impl ClientView {
             wf_rows,
             empty,
             n_u8: self.wf.len(),
+            emit_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            // Sent on a client's first frame and again only when it changes.
+            slow: (self.slow_sent != Some(shared.slow_rev)).then(|| crate::wire::SlowHeader {
+                rev: shared.slow_rev,
+                n_f32: shared.slow_n,
+                f32: shared.slow_map.clone(),
+            }),
             ..Default::default()
         };
+        self.slow_sent = Some(shared.slow_rev);
         header.u8.push("waterfall", 0, self.wf.len());
 
         crate::frame::encode(&header, shared, &self.wf, &mut self.out);
@@ -1413,6 +1477,115 @@ fn scattered_info(hub: &Hub, section: &mut crate::frame::F32Section) -> crate::w
         min_frames: sp::MIN_FRAMES,
         t_end_s,
         links,
+    }
+}
+
+/// Transmitters sent to the console: the busiest ones, so a crowded ambient
+/// channel cannot grow the frame.
+const SURROUND_LINKS: usize = 8;
+
+/// Signal strength per transmitter over the last hour (`surround.rs`), as
+/// header fields plus three concatenated slow arrays: `sr_t` (seconds before
+/// the newest bin start), `sr_a` and `sr_b` (mean dBm per bin on receive chain
+/// 0 and 1, NaN for a gap).
+///
+/// Only closed bins travel, so the arrays change once per bin and the slow
+/// section is sent once per bin, not once per frame.
+fn surround_info(
+    hub: &Hub,
+    newest_record_ns: u64,
+    section: &mut crate::frame::F32Section,
+) -> crate::wire::SurroundInfo {
+    use crate::surround as sr;
+    let mut all = hub.surround.snapshot();
+    let heard = all.len();
+    // Busiest in its newest closed bin first; the total breaks ties, and the
+    // address makes the order stable from frame to frame.
+    all.sort_by(|a, b| {
+        let rate = |l: &sr::Link| l.bins.back().map_or(0, |x| x.records);
+        rate(b)
+            .cmp(&rate(a))
+            .then(b.records.cmp(&a.records))
+            .then(a.mac.cmp(&b.mac))
+    });
+    all.truncate(SURROUND_LINKS);
+    let t_end_s = all
+        .iter()
+        .filter_map(|l| l.bins.back().map(|b| b.start_s))
+        .max()
+        .unwrap_or(0);
+    let (mut t, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
+    let mut links = Vec::with_capacity(all.len());
+    for l in &all {
+        let offset = t.len();
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for bin in &l.bins {
+            t.push(-(t_end_s.saturating_sub(bin.start_s) as f32));
+            a.push(bin.dbm[0]);
+            b.push(bin.dbm[1]);
+            for v in bin.dbm {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        let last = l.bins.back();
+        links.push(crate::wire::SurroundLink {
+            mac: Mac(l.mac),
+            offset,
+            points: l.bins.len(),
+            records: l.records,
+            rate_hz: last.map_or(0.0, |x| x.records as f64 / sr::BIN_S as f64),
+            age_s: newest_record_ns.saturating_sub(l.last_ns) as f64 / 1e9,
+            last_dbm: [0, 1].map(|c| last.map(|x| x.dbm[c]).filter(|v| v.is_finite())),
+            min_dbm: lo.is_finite().then_some(lo),
+            max_dbm: hi.is_finite().then_some(hi),
+        });
+    }
+    section.push("sr_t", &t);
+    section.push("sr_a", &a);
+    section.push("sr_b", &b);
+    crate::wire::SurroundInfo {
+        bin_s: sr::BIN_S,
+        t_end_s,
+        heard,
+        links,
+    }
+}
+
+/// Channel occupancy per minute (`airtime.rs`), as header fields plus three
+/// slow arrays: `oc_t` (minutes before the newest minute), `oc_inj` and
+/// `oc_other` (percent of the minute on air).
+fn occupancy_info(
+    hub: &Hub,
+    section: &mut crate::frame::F32Section,
+) -> crate::wire::OccupancyInfo {
+    let s = hub.airtime.snapshot();
+    let last_s = s.minutes.last().map_or(0, |m| m.start_s);
+    let pct = |seconds: f32| seconds / 60.0 * 100.0;
+    let (mut t, mut inj, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    for m in &s.minutes {
+        t.push(-(last_s.saturating_sub(m.start_s) as f32 / 60.0));
+        inj.push(pct(m.injector_s));
+        other.push(pct(m.other_s));
+    }
+    section.push("oc_t", &t);
+    section.push("oc_inj", &inj);
+    section.push("oc_other", &other);
+    let last = s.minutes.last().copied().unwrap_or_default();
+    crate::wire::OccupancyInfo {
+        available: s.available,
+        stale: s.stale(),
+        age_s: s.age_s,
+        minute_start_s: last.start_s,
+        injector_pct: pct(last.injector_s) as f64,
+        other_pct: pct(last.other_s) as f64,
+        known_frames: last.known_frames,
+        unknown_frames: last.unknown_frames,
+        injector_dbm: last.rssi_dbm[0],
+        other_dbm: last.rssi_dbm[1],
+        points: s.minutes.len(),
     }
 }
 
@@ -2209,6 +2382,32 @@ mod tests {
             "scattered.min_frames",
             "scattered.t_end_s",
             "scattered.links",
+            "surround.bin_s",
+            "surround.t_end_s",
+            "surround.heard",
+            "surround.links",
+            "slow.f32.sr_t",
+            "slow.f32.sr_a",
+            "slow.f32.sr_b",
+            // The other `nic.*` fields are null without the fleet's telemetry
+            // file; `nicfile::tests` pins their names.
+            "nic.available",
+            "ble_live.available",
+            "ble_live.stale",
+            "ble_live.devices",
+            "ble_live.hist",
+            "occupancy.available",
+            "occupancy.stale",
+            "occupancy.injector_pct",
+            "occupancy.other_pct",
+            "occupancy.known_frames",
+            "occupancy.unknown_frames",
+            "occupancy.injector_dbm",
+            "occupancy.other_dbm",
+            "occupancy.points",
+            "slow.f32.oc_t",
+            "slow.f32.oc_inj",
+            "slow.f32.oc_other",
             "node.ticks",
             "node.history",
             "labels.window",
@@ -2220,10 +2419,13 @@ mod tests {
             "labels.sensing.labelled",
             "labels.sensing.kinds",
             "labels.sensing.setups",
-            "f32.sp_t",
-            "f32.sp_v",
-            "f32.sp_share",
-            "f32.sp_state",
+            "emit_ms",
+            "slow.rev",
+            "slow.n_f32",
+            "slow.f32.sp_t",
+            "slow.f32.sp_v",
+            "slow.f32.sp_share",
+            "slow.f32.sp_state",
             "f32.node_t",
             "f32.node_nic_c",
             "f32.node_soc_c",

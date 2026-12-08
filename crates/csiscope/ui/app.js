@@ -23,8 +23,30 @@ const el = (sel, root = document) => root.querySelector(sel);
 /** Set a readout's short text and keep the long version in its tooltip. */
 function readout(id, html, tip) {
   const n = $(id);
-  if (n.innerHTML !== html) n.innerHTML = html;
-  n.title = tip || n.textContent;
+  setHtml(n, html);
+  const title = tip || n.textContent;
+  if (n.title !== title) n.title = title;
+}
+
+/**
+ * Write markup or text only when it differs from the last write.
+ *
+ * Most of what a frame says is what the previous frame said. Writing it again
+ * replaces DOM nodes for nothing (measured 2026-12-07: about 260 DOM changes a
+ * second at 5 frames a second), and a replaced node drops a text selection and
+ * an open tooltip. The last value is kept on the node, because `innerHTML`
+ * read back is the browser's serialisation, not the string that was written.
+ */
+function setHtml(n, html) {
+  if (n._html !== html) { n._html = html; n.innerHTML = html; }
+}
+function setText(n, text) {
+  if (n._text !== text) { n._text = text; n.textContent = text; }
+}
+
+/** Right-align a value in `width` characters, so a readout keeps its length. */
+function pad(v, width) {
+  return String(v).padStart(width, ' ');
 }
 
 /**
@@ -89,13 +111,18 @@ function table(node, columns, rows, opts = {}) {
       return `<tr data-i="${i}" class="${cls}">${cells}</tr>`;
     })
     .join('');
-  node.innerHTML = head + `<tbody>${body}</tbody>`;
-  if (opts.click) {
-    node.querySelectorAll('tbody tr').forEach((tr) => {
-      tr.addEventListener('click', (ev) => {
-        if (ev.target.tagName === 'BUTTON') return;
-        opts.click(rows[+tr.dataset.i], +tr.dataset.i);
-      });
+  setHtml(node, head + `<tbody>${body}</tbody>`);
+  // One delegated listener per table, reading the newest rows. The markup is
+  // no longer replaced on every frame, so a listener per row would keep the
+  // rows of the frame that last changed the text.
+  node._rows = rows;
+  node._click = opts.click || null;
+  if (opts.click && !node._wired) {
+    node._wired = true;
+    node.addEventListener('click', (ev) => {
+      const tr = ev.target.closest('tbody tr');
+      if (!tr || !node._click || ev.target.tagName === 'BUTTON') return;
+      node._click(node._rows[+tr.dataset.i], +tr.dataset.i);
     });
   }
   return node;
@@ -103,11 +130,11 @@ function table(node, columns, rows, opts = {}) {
 
 /** Two-column key/value table — the console's default for any small record. */
 function kv(node, pairs) {
-  node.innerHTML = pairs
+  setHtml(node, pairs
     .map(([k, v, cls]) =>
       `<tr><td class="dim">${k}</td>` +
       `<td class="mono clip ${cls || ''}" title="${String(v).replace(/<[^>]*>/g, '')}">${v}</td></tr>`)
-    .join('');
+    .join(''));
 }
 
 async function api(path, opts) {
@@ -134,8 +161,22 @@ function decodeFrame(buf) {
   const a = {}, b = {};
   for (const [k, [o, l]] of Object.entries(h.f32)) a[k] = f32.subarray(o, o + l);
   for (const [k, [o, l]] of Object.entries(h.u8)) b[k] = u8.subarray(o, o + l);
+  // The slow section (`wire::SlowHeader`) arrives on the first frame and then
+  // only when it changes. It is copied out of the frame, because the cache
+  // must not keep every frame that carried it alive.
+  if (h.slow) {
+    let off = base + h.n_f32 * 4 + h.n_u8;
+    off += (4 - (off % 4)) % 4;
+    const s = new Float32Array(buf.slice(off, off + h.slow.n_f32 * 4));
+    slowArrays = {};
+    for (const [k, [o, l]] of Object.entries(h.slow.f32)) slowArrays[k] = s.subarray(o, o + l);
+  }
+  Object.assign(a, slowArrays);
   return { h, a, b };
 }
+
+/** The newest slow arrays (scattered power), shared by every later frame. */
+let slowArrays = {};
 
 // ------------------------------------------------------------------- state
 
@@ -157,8 +198,8 @@ const S = {
   renderErrorShown: false,
   public: document.body.dataset.public === 'true',
   scopeKey: null,
-  historyFrame: null,
   dopplerRecord: null,
+  dopplerSlide: null,     // {from, span}: the newest column is still sliding in
   reconnects: 0,
 };
 
@@ -171,7 +212,7 @@ function setupPanels() {
   for (const id of ['spectrum', 'phase', 'cir', 'constellation', 'chains',
                     'tones', 'rssi', 'jitter', 'clocks',
                     'metronome', 'bandplan', 'ratio', 'tonestats',
-                    'scattered', 'node']) {
+                    'scattered', 'node', 'surround', 'imbalance', 'occupancy', 'ble']) {
     panels[id] = new Panel(el('canvas', $(`p-${id}`)));
   }
   // Depth is history length, in lines. The waterfall gets one line per record
@@ -208,22 +249,36 @@ function pctSignal(arr, q) {
 
 // -- waterfall ----------------------------------------------------------------
 
-function renderWaterfall(f, append = true) {
+/**
+ * Queue one frame's waterfall rows for release over the frame's own interval.
+ *
+ * The rows of a frame are the records that arrived during `span` ms, oldest
+ * first. Releasing them evenly over the same span, starting at `due`, makes
+ * the image scroll at the record rate instead of once per frame.
+ */
+function ingestWaterfall(f, due, span) {
   const { h, b } = f;
   const n = h.waterfall.bins;
-  const all = h.waterfall.scope === 'all';
   // Bin count changes when the scope or the class does; the buffer holds rows
   // of a fixed width, so it has to start over rather than tear.
   if (S.wfWidth !== n) { S.wfWidth = n; heat.waterfall.clear(); }
-  heat.waterfall.setRamp(S.ramp);
-  if (append) heat.waterfall.push(b.waterfall, h.wf_rows, n);
-  heat.waterfall.render();
+  const rows = h.wf_rows;
+  for (let r = 0; r < rows; r++) {
+    heat.waterfall.enqueue(b.waterfall.subarray(r * n, (r + 1) * n), n,
+      due + ((r + 1) / rows) * span);
+  }
+}
+
+function renderWaterfall(f) {
+  const { h } = f;
+  const n = h.waterfall.bins;
+  const all = h.waterfall.scope === 'all';
 
   drawRampLegend(el('canvas.legend', $('p-waterfall')), S.ramp,
     S.settings.db_min, S.settings.db_max, 'dB');
-  el('.sub', $('p-waterfall')).textContent = all
+  setText(el('.sub', $('p-waterfall')), all
     ? '|H| dB · frequency (x) × displayed records (y, newest top; uneven time) · all classes'
-    : '|H| dB · subcarrier (x) × displayed records (y, newest top; uneven time)';
+    : '|H| dB · subcarrier (x) × displayed records (y, newest top; uneven time)');
 
   // The waterfall cannot show 600 lines a second at 20 frames a second; saying
   // how much it skipped is the difference between a display and a claim.
@@ -237,7 +292,7 @@ function renderWaterfall(f, append = true) {
   const cov = offered > 0 ? (100 * shown) / offered : null;
   const coverage = cov === null
     ? (empty > 0 ? `<span class="warn">${empty} empty</span>` : '<span class="dim">no rows</span>')
-    : `${shown} rows/frame · ${cov.toFixed(0)}% drawn`;
+    : `${pad(shown, 3)} rows/frame · ${pad(cov.toFixed(0), 3)}% drawn`;
 
   readout('r-waterfall',
     (all ? `all classes · ${fmt(h.waterfall.span_mhz, 1)} MHz`
@@ -507,13 +562,61 @@ function renderTones(f) {
 
 // -- RSSI ---------------------------------------------------------------------
 
+/** The surround link of the transmitter every other panel describes, if any. */
+function selectedLink(h) {
+  const links = (h.surround && h.surround.links) || [];
+  return links.find((l) => l.mac === h.transmitter.selected) || null;
+}
+
+/** Time axis label for a history given in seconds before now. */
+function agoFmt(spanS) {
+  return spanS > 600 ? (v) => `${(v / 60).toFixed(0)}m` : (v) => `${v.toFixed(0)}s`;
+}
+
+const dbm = (v) => (v === null || v === undefined ? '—' : v.toFixed(0));
+
 function renderRssi(f) {
   const { h, a } = f;
   const p = panels.rssi;
+  const link = selectedLink(h);
+  const windowTip =
+    'Per-chain RSSI in dBm. The driver reports a positive magnitude and csiq ' +
+    'negates it at parse time, so records carry ordinary signal strength. This ' +
+    'is the only absolute amplitude reference available: |H| is AGC-relative ' +
+    'and carries channel shape alone. A zero means the chain reported nothing.';
+
+  // The long history, once it holds two bins: one line per antenna.
+  if (link && link.points >= 2 && a.sr_t) {
+    const t = a.sr_t.subarray(link.offset, link.offset + link.points);
+    const ya = a.sr_a.subarray(link.offset, link.offset + link.points);
+    const yb = a.sr_b.subarray(link.offset, link.offset + link.points);
+    let lo = Infinity, hi = -Infinity;
+    for (const arr of [ya, yb]) {
+      for (const v of arr) if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    }
+    if (!Number.isFinite(lo)) { lo = -90; hi = -30; }
+    // At least 10 dB of axis, or a steady link reads as dramatic noise.
+    const mid = (lo + hi) / 2, half = Math.max((hi - lo) / 2 + 2, 5);
+    const span = -t[0];
+    p.begin({ x0: Math.min(t[0], -60), x1: 0, y0: mid - half, y1: mid + half,
+              xfmt: agoFmt(span), yfmt: (v) => v.toFixed(0) });
+    p.seriesY(ya, CATEGORICAL[0], 1.3, t);
+    p.seriesY(yb, CATEGORICAL[1], 1.3, t);
+    p.note('dBm · blue: antenna 0 · orange: antenna 1', 'tl');
+    p.note('time before the newest 5-s bin →', 'bl');
+    p.end();
+    setText($('sub-rssi'), 'RSSI per antenna, dBm · selected transmitter · 5-s bins · last hour');
+    const [la, lb] = link.last_dbm;
+    readout('r-rssi', `${pad(dbm(la), 4)} / ${pad(dbm(lb), 4)} dBm`,
+      'Mean RSSI of the newest closed 5-second bin, antenna 0 / antenna 1. ' + windowTip);
+    return;
+  }
+
   const len = h.series.len;
   const nc = h.series.rssi_chains;
   const flat = a.rssi_series;
   if (!flat || !len) return;
+  setText($('sub-rssi'), 'RSSI per antenna, dBm · analysis window (the hour history starts after two 5-s bins)');
 
   // Records carry dBm (csiq negates the driver's magnitude at parse time), so
   // the axis is a real signal-strength scale. Ranged from the data but held to
@@ -537,11 +640,257 @@ function renderRssi(f) {
     'and carries channel shape alone. A zero means the chain reported nothing.');
 }
 
+// -- antenna imbalance ----------------------------------------------------------
+
+function renderImbalance(f) {
+  const { h, a } = f;
+  const p = panels.imbalance;
+  const link = selectedLink(h);
+  if (!link || link.points < 2 || !a.sr_t) {
+    setEmpty('p-imbalance', 'No history yet. The line starts when the selected ' +
+      'transmitter has two closed 5-second bins.');
+    readout('r-imbalance', '<span class="dim">no history</span>');
+    return;
+  }
+  const t = a.sr_t.subarray(link.offset, link.offset + link.points);
+  const d = new Float32Array(link.points);
+  let lo = Infinity, hi = -Infinity, n = 0;
+  for (let i = 0; i < link.points; i++) {
+    d[i] = a.sr_a[link.offset + i] - a.sr_b[link.offset + i];
+    if (Number.isFinite(d[i])) { lo = Math.min(lo, d[i]); hi = Math.max(hi, d[i]); n++; }
+  }
+  if (!n) {
+    setEmpty('p-imbalance', 'One antenna has no RSSI reading for this transmitter, ' +
+      'so there is no difference to draw.');
+    readout('r-imbalance', '<span class="warn">one antenna</span>');
+    return;
+  }
+  setEmpty('p-imbalance', null);
+  const mid = (lo + hi) / 2, half = Math.max((hi - lo) / 2 + 1, 3);
+  p.begin({ x0: Math.min(t[0], -60), x1: 0, y0: mid - half, y1: mid + half,
+            xfmt: agoFmt(-t[0]), yfmt: (v) => v.toFixed(1) });
+  if (mid - half < 0 && mid + half > 0) p.rule('y', 0, THEME.AXIS, 'equal');
+  p.seriesY(d, CATEGORICAL[2], 1.3, t);
+  p.note('dB · antenna 0 minus antenna 1', 'tl');
+  p.note('time before the newest 5-s bin →', 'bl');
+  p.end();
+  const last = d[link.points - 1];
+  readout('r-imbalance',
+    `now ${pad(Number.isFinite(last) ? (last > 0 ? '+' : '') + last.toFixed(1) : '—', 5)} dB · ` +
+    `range ${(hi - lo).toFixed(1)} dB`,
+    `Antenna 0 minus antenna 1 over ${n} bins: from ${lo.toFixed(1)} to ${hi.toFixed(1)} dB.`);
+}
+
+// -- channel occupancy ----------------------------------------------------------
+
+/** Percent with enough digits for a value that may be 0.01 or 40. */
+function pctFmt(v) {
+  if (!(v > 0)) return '0';
+  return v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v >= 0.1 ? v.toFixed(2) : v.toFixed(3);
+}
+
+function renderOccupancy(f) {
+  const { h, a } = f;
+  const p = panels.occupancy;
+  const o = h.occupancy;
+  if (!o || !o.available || !a.oc_t || !a.oc_t.length) {
+    setEmpty('p-occupancy', 'No airtime file on this host. csid writes it once a ' +
+      'minute on a fleet node while a capture runs.');
+    readout('r-occupancy', '<span class="dim">no file</span>');
+    return;
+  }
+  if (o.stale) {
+    setEmpty('p-occupancy', `The newest minute ended ${Math.round(o.age_s / 60)} min ago, ` +
+      'so no capture writes airtime now. The file of the last capture is not shown as current.');
+    readout('r-occupancy', '<span class="warn">stale</span>');
+    return;
+  }
+  setEmpty('p-occupancy', null);
+  // Logarithmic: the injector and everybody else differ by orders of
+  // magnitude, and two linear axes on one plot are not allowed here.
+  const FLOOR = -3;
+  const log = (arr) => Float32Array.from(arr, (v) => (v > 0 ? Math.max(FLOOR, Math.log10(v)) : FLOOR));
+  const t = a.oc_t;
+  p.begin({ x0: Math.min(t[0], -10), x1: 0, y0: FLOOR, y1: 2, yticks: 5,
+            xfmt: (v) => `${v.toFixed(0)}m`, yfmt: (v) => `${pctFmt(10 ** v)}%` });
+  const inj = log(a.oc_inj), other = log(a.oc_other);
+  p.seriesY(inj, CATEGORICAL[0], 1.3, t);
+  p.seriesY(other, CATEGORICAL[1], 1.3, t);
+  // The newest minute as a mark: one minute alone is a point, not a line.
+  const n = t.length - 1;
+  p.scatter([t[n], t[n]], [inj[n], other[n]], (i) => CATEGORICAL[i], 2.5);
+  p.note('% of the minute · blue: injector · orange: others', 'tl');
+  p.note('minutes before the newest minute →', 'bl');
+  p.end();
+  const sig = (d) => d.map(dbm).join(' / ');
+  readout('r-occupancy',
+    `injector ${pad(pctFmt(o.injector_pct), 5)}% · others ${pad(pctFmt(o.other_pct), 5)}%`,
+    `Newest minute: injector frames on air ${pctFmt(o.injector_pct)} % of the time, ` +
+    `other frames ${pctFmt(o.other_pct)} %. ${o.known_frames} frames with a known ` +
+    `airtime, ${o.unknown_frames} without. Median radiotap signal per antenna: ` +
+    `injector ${sig(o.injector_dbm)} dBm, others ${sig(o.other_dbm)} dBm. ` +
+    'A lower bound: only decoded frames are counted.');
+}
+
+// -- Bluetooth devices in range -------------------------------------------------
+
+function renderBle(f) {
+  const p = panels.ble;
+  const b = f.h.ble_live;
+  if (!b || !b.available) {
+    setEmpty('p-ble', 'No live Bluetooth summary on this host. The continuous scan of a ' +
+      'newer csid writes one every 10 seconds.');
+    readout('r-ble', '<span class="dim">no file</span>');
+    return;
+  }
+  if (b.stale) {
+    setEmpty('p-ble', `The newest scan summary is ${b.age_s} s old, so the scan is not ` +
+      'running now. The old count is not shown as current.');
+    readout('r-ble', '<span class="warn">stale</span>');
+    return;
+  }
+  setEmpty('p-ble', null);
+  const n = b.hist.length;
+  const lo = b.hist_lo_dbm, step = b.hist_step_db;
+  // A multiple of four, so the four ticks are whole devices.
+  const top = Math.max(4, Math.ceil(Math.max(...b.hist) / 4) * 4);
+  // Bars sit between their bin edges, so the axis is the edges, not the bins.
+  p.begin({ x0: lo, x1: lo + n * step, y0: 0, y1: top, xticks: n / 2, yticks: 4,
+            xfmt: (v) => v.toFixed(0), yfmt: (v) => v.toFixed(0) });
+  const { ctx } = p;
+  ctx.fillStyle = CATEGORICAL[4];
+  b.hist.forEach((count, i) => {
+    if (!count) return;
+    const x0 = p.px(lo + i * step) + 1, x1 = p.px(lo + (i + 1) * step) - 1;
+    ctx.fillRect(x0, p.py(count), x1 - x0, p.py(0) - p.py(count));
+  });
+  p.note('devices', 'tl');
+  p.note('strongest RSSI, dBm · stronger →', 'bl');
+  p.end();
+  const med = b.rssi_median_dbm;
+  readout('r-ble',
+    `${pad(b.devices, 3)} devices` + (med === null ? '' : ` · median ${pad(med.toFixed(0), 4)} dBm`),
+    `${b.devices} address labels advertised in the last ${b.interval_s.toFixed(0)} s, at ` +
+    `${b.rate_hz.toFixed(0)} advertisements a second. The count is an upper bound on ` +
+    'devices: a device that changes its private address inside the interval is counted twice.');
+}
+
+// -- radio hardware -------------------------------------------------------------
+
+function renderNic(f) {
+  const n = f.h.nic;
+  if (!n || !n.available) {
+    setEmpty('p-nic', 'No NIC telemetry file on this host. A fleet node writes one for its metrics.');
+    readout('r-nic', '<span class="dim">no file</span>');
+    return;
+  }
+  setEmpty('p-nic', null);
+  const v = (x, unit = '', digits = 0) =>
+    (x === null || x === undefined ? '—' : `${typeof x === 'number' ? x.toFixed(digits) : x}${unit}`);
+  const recordCh = f.h.radio.channel;
+  const tuned = n.channel === null ? '—'
+    : `ch ${v(n.channel)} · ${v(n.freq_mhz)} MHz · ${v(n.width_mhz)} MHz wide`;
+  const disagree = n.channel !== null && recordCh !== n.channel;
+  const age = n.file_age_s;
+  kv($('tbl-nic'), [
+    ['CSI radio', `${v(n.monitor_if)} · ${v(n.driver)}`],
+    ['firmware', v(n.firmware)],
+    ['kernel module', v(n.kernel_module)],
+    ['chip temperature', v(n.temp_c, ' °C'), n.temp_c > 80 ? 'bad' : n.temp_c > 70 ? 'warn' : ''],
+    ['tuned to', tuned + (disagree ? ` · records say ch ${recordCh}` : ''), disagree ? 'bad' : ''],
+    ['transmit power', v(n.txpower_dbm, ' dBm')],
+    ['regulatory domain', v(n.regdom)],
+    ['rfkill', n.rfkill_blocked === null ? '—' : n.rfkill_blocked ? 'BLOCKED' : 'not blocked',
+      n.rfkill_blocked ? 'bad' : ''],
+    ['network link', n.mgmt_if === null ? '—'
+      : `${n.mgmt_if} · ${n.mgmt_associated ? 'associated' : 'NOT associated'}`,
+      n.mgmt_associated === false ? 'bad' : ''],
+    ['link signal', v(n.mgmt_signal_dbm, ' dBm'), n.mgmt_signal_dbm < -75 ? 'warn' : ''],
+    ['link rate', n.mgmt_rx_mbps === null ? '—'
+      : `${v(n.mgmt_rx_mbps)} / ${v(n.mgmt_tx_mbps)} Mbit/s rx / tx`],
+    ['link tx failed', v(n.mgmt_tx_failed)],
+    ['file age', age === null ? '—' : `${age} s`, age > 180 ? 'warn' : ''],
+  ]);
+  readout('r-nic', `${pad(v(n.temp_c), 3)} °C · ch ${v(n.channel)}`,
+    'Chip temperature and tuned channel of the radio that produces the CSI.');
+}
+
+// -- transmitters in range ------------------------------------------------------
+
+function renderSurround(f) {
+  const { h } = f;
+  const p = panels.surround;
+  const s = h.surround;
+  const links = (s && s.links) || [];
+  const shown = links.filter((l) => l.last_dbm[0] !== null || l.last_dbm[1] !== null);
+  if (!shown.length) {
+    setEmpty('p-surround', 'No transmitter has a closed 5-second bin yet.');
+    readout('r-surround', '<span class="dim">waiting</span>');
+    return;
+  }
+  setEmpty('p-surround', null);
+
+  // One dBm axis for every row, so positions compare between transmitters.
+  let lo = Infinity, hi = -Infinity;
+  for (const l of shown) {
+    for (const v of [l.min_dbm, l.max_dbm, ...l.last_dbm]) {
+      if (v !== null && v !== undefined) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    }
+  }
+  lo = Math.min(Math.floor(lo / 10) * 10, -80);
+  hi = Math.max(Math.ceil(hi / 10) * 10, -40);
+  const rows = Math.max(shown.length, 4);
+  p.begin({ x0: lo, x1: hi, y0: -0.5, y1: rows - 0.5, yticks: 1, xticks: (hi - lo) / 10,
+            xfmt: (v) => v.toFixed(0), yfmt: () => '' });
+  const { ctx } = p;
+  shown.forEach((l, i) => {
+    // Row 0, the busiest transmitter, is at the top.
+    const y = p.py(rows - 1 - i);
+    const selected = l.mac === h.transmitter.selected;
+    // Range over the last hour, both antennas.
+    if (l.min_dbm !== null && l.max_dbm !== null) {
+      ctx.fillStyle = 'rgba(125,135,148,.28)';
+      ctx.fillRect(p.px(l.min_dbm), y + 3, Math.max(2, p.px(l.max_dbm) - p.px(l.min_dbm)), 5);
+    }
+    l.last_dbm.forEach((v, c) => {
+      if (v === null) return;
+      ctx.fillStyle = CATEGORICAL[c];
+      ctx.beginPath();
+      // Antenna 0 is a disc and antenna 1 a square: the pair must not depend
+      // on colour alone.
+      if (c === 0) ctx.arc(p.px(v), y + 5.5, 4, 0, 6.2832);
+      else ctx.rect(p.px(v) - 3.5, y + 2, 7, 7);
+      ctx.fill();
+    });
+    ctx.fillStyle = selected ? THEME.INK : THEME.MUTED;
+    ctx.textAlign = 'left';
+    const age = l.age_s < 1.5 ? 'now' : `${l.age_s.toFixed(0)} s ago`;
+    ctx.fillText(`${l.mac}  ·  ${l.rate_hz.toFixed(l.rate_hz < 10 ? 1 : 0)} Hz  ·  ${age}` +
+      (selected ? '  ·  selected' : ''), p.pad.l + 4, y - 7);
+  });
+  p.note('● antenna 0   ■ antenna 1   ▬ range, last hour', 'tl');
+  p.note('RSSI, dBm · stronger →', 'bl');
+  p.end();
+
+  const more = s.heard - links.length;
+  readout('r-surround',
+    `${pad(s.heard, 2)} heard` + (more > 0 ? ` · ${links.length} shown` : ''),
+    `${s.heard} transmitter(s) produced CSI records since the console started` +
+    (more > 0 ? `; the ${links.length} busiest are shown. ` : '. ') +
+    'A transmitter whose frames give no CSI record is not counted.');
+}
+
 // -- Doppler ------------------------------------------------------------------
 
 const DOPPLER_FLOOR = -45;
 
-function renderDoppler(f, append = true) {
+/**
+ * Append one frame's Doppler column, and start its slide.
+ *
+ * Returns nothing. The column is drawn by `drawDoppler`, which the render loop
+ * calls on every animation frame while the column slides into place.
+ */
+function ingestDoppler(f, due, span) {
   const { h, a } = f;
   const d = h.doppler;
   const y = a.doppler_db;
@@ -550,12 +899,7 @@ function renderDoppler(f, append = true) {
   // image rather than by drawing an empty axis.
   if (h.nulls && h.nulls.no_measurement) {
     heat.doppler.clear();
-    heat.doppler.render();
     S.dopplerAxis = null;
-    readout('r-doppler', '<span class="bad">no measurement</span>',
-      `Every one of the ${h.nulls.considered} records in this window arrived with ` +
-      'an all-zero I/Q matrix, so there is no series to transform. Check the ' +
-      'driver — this is not a still room.');
     return;
   }
 
@@ -582,15 +926,26 @@ function renderDoppler(f, append = true) {
     const v = y[y.length - 1 - i];
     col[i] = Math.max(0, Math.min(255, Math.round(((v - DOPPLER_FLOOR) / -DOPPLER_FLOOR) * 255)));
   }
-  heat.doppler.setRamp(S.ramp);
   // A shared analysis may be sent more than once. Repainting or an idle
   // refresh is not another observation of the channel.
   const record = `${h.stream.session_changes}:${h.record.ftm_ticks}`;
-  if (append && record !== S.dopplerRecord) {
+  if (record !== S.dopplerRecord) {
     heat.doppler.push(col, 1, y.length);
     S.dopplerRecord = record;
+    S.dopplerSlide = { from: due, span };
   }
-  heat.doppler.render();
+}
+
+/** Draw the spectrogram at its current slide position, with its axis labels. */
+function drawDoppler(now) {
+  heat.doppler.setRamp(S.ramp);
+  const s = S.dopplerSlide;
+  const shift = s ? Math.max(0, 1 - (now - s.from) / s.span) : 0;
+  if (shift === 0) S.dopplerSlide = null;
+  heat.doppler.render(shift);
+  const h = S.frame && S.frame.h;
+  if (!h || (h.nulls && h.nulls.no_measurement)) return;
+  const d = h.doppler;
   const ctx = heat.doppler.ctx;
   const dpr = window.devicePixelRatio || 1;
   ctx.save();
@@ -606,6 +961,19 @@ function renderDoppler(f, append = true) {
     ctx.fillText(label, 5, at);
   }
   ctx.restore();
+}
+
+function renderDoppler(f) {
+  const { h, a } = f;
+  const d = h.doppler;
+  if (!a.doppler_db || !a.doppler_db.length) return;
+  if (h.nulls && h.nulls.no_measurement) {
+    readout('r-doppler', '<span class="bad">no measurement</span>',
+      `Every one of the ${h.nulls.considered} records in this window arrived with ` +
+      'an all-zero I/Q matrix, so there is no series to transform. Check the ' +
+      'driver — this is not a still room.');
+    return;
+  }
 
   drawRampLegend(el('canvas.legend', $('p-doppler')), S.ramp,
     DOPPLER_FLOOR, 0, 'dB rel. peak');
@@ -1008,7 +1376,7 @@ function renderMetronome(f) {
   }[verdict] || '';
 
   readout('r-metronome',
-    `slot ${fmt(m.slot_us / 1000, 2)} ms · deficit ${deficit} · ` +
+    `slot ${fmt(m.slot_us / 1000, 2)} ms · deficit ${pad(deficit, 5)} · ` +
     `<span class="${verdictCls}">${verdict}</span>`,
     `Nominal slot ${fmt(m.slot_us / 1000, 3)} ms (${m.slot_source}), so the ` +
     `commanded rate is ${fmt(m.commanded_hz)} Hz. This transmitter delivered ` +
@@ -1052,14 +1420,11 @@ function renderBandplan(f) {
   if (!bp || !xs || !xs.length) return;
 
   if (!bp.applicable) {
-    p.begin({ x0: -1, x1: 1, y0: 0, y1: 1, xticks: 1, yticks: 1 });
-    p.note('no BLE channel can exist in this passband', 'tl', THEME.MUTED);
-    p.end();
-    note.className = 'verdict ok';
-    note.textContent = bp.verdict;
+    setEmpty('p-bandplan', bp.verdict);
     readout('r-bandplan', '<span class="ok">not 2.4 GHz</span>', bp.verdict);
     return;
   }
+  setEmpty('p-bandplan', null);
 
   const lo = med && med.length ? pctSignal(med, 0.02) - 4 : 0;
   const hi = med && med.length ? pctSignal(med, 0.99) + 4 : 60;
@@ -1160,7 +1525,7 @@ function renderRatio(f) {
 
   const g = h.geometry;
   readout('r-ratio',
-    `chain ${g.chain} / ${g.chain_b} · |ratio| ${fmt(amp[Math.floor(amp.length / 2)])} dB`,
+    `chain ${g.chain} / ${g.chain_b} · |ratio| ${pad(fmt(amp[Math.floor(amp.length / 2)]), 5)} dB`,
     'H_a/H_b across two chains of one radio. Carrier-frequency offset, ' +
     'sampling-frequency offset and packet-detection delay are common to both ' +
     'chains, so the division cancels them exactly (FarSense, Zeng et al. 2019). ' +
@@ -1366,8 +1731,8 @@ function renderScattered(f) {
       'Scattered power is computed only on the fleet injector\'s frames: source ' +
       'MAC 02:6d:6f:6e:*, legacy OFDM, 52 tones, two receive chains. None has ' +
       'arrived since csiscope started. An ambient capture has no link to report.');
-    $('sp-legend').innerHTML = '';
-    $('tbl-scattered').innerHTML = '';
+    setHtml($('sp-legend'), '');
+    setHtml($('tbl-scattered'), '');
     return;
   }
 
@@ -1406,9 +1771,9 @@ function renderScattered(f) {
   p.note('time before the newest block →', 'bl');
   p.end();
 
-  $('sp-legend').innerHTML = links
+  setHtml($('sp-legend'), links
     .map((l, i) => `<span><i style="background:${CATEGORICAL[i % CATEGORICAL.length]}"></i>${l.mac}</span>`)
-    .join('');
+    .join(''));
 
   const live = links.filter((l) => l.last && l.last.sp !== null);
   readout('r-scattered',
@@ -1464,17 +1829,17 @@ function renderNode(f) {
   const p = panels.node;
   const n = h.node;
   if (!n || !n.ticks || !a.node_t || !a.node_t.length) {
-    p.begin({ x0: -10, x1: 0, y0: 30, y1: 70, xticks: 5, yticks: 2 });
-    p.note('no node tick yet: csid sends one per export.node_state_seconds (60 s)', 'tl');
-    p.end();
+    setEmpty('p-node', 'No node tick yet. csid sends one per export.node_state_seconds ' +
+      '(60 s), and csid 0.8.1 or older sends none.');
     readout('r-node', '<span class="dim">no tick</span>',
       'csid attaches its node reading (temperatures, throttling, spool, load) to ' +
       'one live record per export.node_state_seconds, 60 s by default. None has ' +
       'arrived: the capture started less than a minute ago, the interval is 0, ' +
       'or csid is 0.8.1 or older, which kept node state in the session summary only.');
-    $('tbl-nodestate').innerHTML = '';
+    setHtml($('tbl-nodestate'), '');
     return;
   }
+  setEmpty('p-node', null);
   const t = Array.from(a.node_t, (s) => s / 60);
   let lo = Infinity, hi = -Infinity;
   for (const arr of [a.node_nic_c, a.node_soc_c]) {
@@ -1549,7 +1914,7 @@ function renderStrip(f) {
   const t = h.timing.ftm;
   // Rate is for the selected class, which is the rate of the thing on screen —
   // not the channel's total, which is in the CSI-mix panel.
-  $('t-rate').textContent = fmt(t.rate_hz, 0) + ' Hz';
+  setText($('t-rate'), fmt(t.rate_hz, 0) + ' Hz');
 
   // The window's own empty share, beside the yield. The yield is what csid saw
   // over the whole session; this is what the analysis on screen right now had
@@ -1563,25 +1928,29 @@ function renderStrip(f) {
 
   $('t-class').textContent =
     `${h.class.label} ${(100 * h.class.share).toFixed(0)}%`;
-  $('t-mimo').textContent = `${h.geometry.nrx}×${h.geometry.ntx}`;
+  setText($('t-mimo'), `${h.geometry.nrx}×${h.geometry.ntx}`);
   // A per-record label would blink between PHY types five times a second on a
   // real channel; the class is fixed, so only MCS and streams can move.
   $('t-phy').textContent = h.record.phy
     ? `m${h.record.phy.mcs} ${h.record.phy.nss}ss`
     : 'unlabelled';
-  $('t-rssi').textContent = (h.record.rssi || []).join(' / ') || '—';
+  setText($('t-rssi'), (h.record.rssi || []).join(' / ') || '—');
   // Weak-signal warning is meaningful again now that the sign is real.
   $('t-rssi').parentElement.classList.toggle('warn',
     (h.record.rssi || []).some((r) => r !== 0 && r < -80));
-  $('t-bundle').textContent = fmt(h.bundle.width_db) + ' dB';
-  $('t-records').textContent = h.stream.received.toLocaleString();
+  setText($('t-bundle'), fmt(h.bundle.width_db) + ' dB');
+  setText($('t-records'), h.stream.received.toLocaleString());
 
   const links = (h.scattered && h.scattered.links) || [];
   const valued = links.filter((l) => l.last && l.last.sp !== null).length;
-  $('t-sp').textContent = links.length ? `${valued}/${links.length}` : '—';
+  setText($('t-sp'), links.length ? `${valued}/${links.length}` : '—');
   $('tile-sp').className = 'tile' + (links.length && !valued ? ' warn' : '');
-  const nic = h.node ? h.node.nic_temp_c : null;
-  $('t-nic').textContent = nic === null || nic === undefined ? '—' : `${nic} °C`;
+  // The node tick is the per-record source. Without one (csid 0.8.1 sends
+  // none), the host's telemetry file gives the same chip's temperature.
+  const tick = h.node ? h.node.nic_temp_c : null;
+  const nic = tick !== null && tick !== undefined ? tick
+    : (h.nic && h.nic.available ? h.nic.temp_c : null);
+  setText($('t-nic'), nic === null || nic === undefined ? '—' : `${nic} °C`);
 
   $('t-class').parentElement.classList.toggle('alert',
     !h.geometry.dimensions_ok || h.radio.channel_mismatch);
@@ -1593,11 +1962,12 @@ function renderStrip(f) {
   const ch = h.radio.channel_mismatch
     ? `ch ${h.radio.channel} (csid says ${h.radio.tuned_channel}) `
     : `ch ${h.radio.channel} `;
-  $('s-session').textContent =
+  setText($('s-session'),
     `session ${h.record.session_uid} · ${ch}` +
     `${h.radio.width} · ${h.geometry.ntone} tones over ${fmt(h.radio.bw_mhz, 1)} MHz ` +
-    `· ${(h.radio.spacing_hz / 1000).toFixed(3)} kHz spacing`;
-  $('s-session').className = h.radio.channel_mismatch ? 'bad' : '';
+    `· ${(h.radio.spacing_hz / 1000).toFixed(3)} kHz spacing`);
+  const sessionClass = h.radio.channel_mismatch ? 'bad' : '';
+  if ($('s-session').className !== sessionClass) $('s-session').className = sessionClass;
   // Two scopes sit between the requested window and the one under the plots,
   // and both shrink it. A Doppler spectrogram computed over 139 records when
   // 256 were asked for is a different measurement, so the narrowing is stated
@@ -1633,7 +2003,7 @@ function renderStrip(f) {
   if (classes > 0) {
     parts.push(`${classes} other class${classes === 1 ? '' : 'es'}`);
   }
-  $('s-skip').textContent = parts.join(' → ');
+  setText($('s-skip'), parts.join(' → '));
 }
 
 // -- the render loop ----------------------------------------------------------
@@ -1649,43 +2019,133 @@ const panelObserver = new IntersectionObserver((entries) => {
 }, { root: document.querySelector('main'), rootMargin: '100px' });
 document.querySelectorAll('.panel').forEach((p) => panelObserver.observe(p));
 
+/** Ask for a repaint of the current frame on the next animation frame. */
 function scheduleRender() {
-  if (dirty) return;
   dirty = true;
-  requestAnimationFrame(() => {
-    dirty = false;
-    const f = S.frame;
-    if (!f || document.hidden || !$('tab-scope').classList.contains('on')) return;
-    try {
-      const append = S.historyFrame !== f;
-      S.historyFrame = f;
-      renderStrip(f);
-      renderCapture(f);
-      // Keep history bounded and advancing even when a heatmap is offscreen.
-      renderWaterfall(f, append);
-      renderDoppler(f, append);
-      for (const [id, draw] of [
-        ['metronome', renderMetronome], ['spectrum', renderSpectrum],
-        ['phase', renderPhase], ['cir', renderCir], ['constellation', renderConstellation],
-        ['chains', renderChains], ['tones', renderTones], ['rssi', renderRssi],
-        ['jitter', renderJitter], ['clocks', renderClocks], ['bandplan', renderBandplan],
-        ['ratio', renderRatio], ['tonestats', renderToneStats],
-        ['scattered', renderScattered], ['node', renderNode],
-      ]) if (visiblePanels.has(`p-${id}`)) draw(f);
-      renderTables(f);
-      renderLabels(f);
-    } catch (e) {
-      // A render bug otherwise shows up as a frozen panel and nothing else —
-      // the console log is invisible unless devtools happen to be open. Say it
-      // once, out loud, then keep quiet so a per-frame fault cannot bury the
-      // screen in toasts.
-      console.error('render', e);
-      if (!S.renderErrorShown) {
-        S.renderErrorShown = true;
-        toast(`render failed: ${e.message}`, true);
-      }
+}
+
+// -- playout ------------------------------------------------------------------
+//
+// The server assembles frames on an even tick. The network does not deliver
+// them evenly: through the intranet proxy on 2026-12-07, at a 200 ms tick, the
+// gap between frames had a median of 156 ms, a 95th percentile of 530 ms and a
+// 99th of 842 ms. Painting each frame on arrival shows that jitter as motion
+// that jumps and then stands still.
+//
+// So frames are shown on the server's clock, a fixed time behind it. `emit_ms`
+// is the server time of a frame. The smallest (arrival - emit_ms) of the last
+// ten seconds is the offset between the two clocks plus the fastest network
+// path, and a frame is due PLAYOUT_MS after that. Only differences are used:
+// the node's clock does not have to be right, only steady over ten seconds.
+const PLAYOUT_MS = 700;
+const play = { queue: [], lags: [], lastDue: 0, lastEmit: 0 };
+
+function enqueueFrame(f) {
+  const now = performance.now();
+  const t = f.h.emit_ms;
+  // No server time (an older csiscope), or a hidden tab whose animation frames
+  // are suspended: show the newest frame as soon as possible and keep nothing.
+  if (!t || document.hidden) {
+    play.queue.length = 0;
+    play.lags.length = 0;
+    play.lastEmit = 0;
+    play.lastDue = now;
+    play.queue.push({ f, due: now, span: 200 });
+    return;
+  }
+  const lag = now - t;
+  play.lags.push([now, lag]);
+  while (now - play.lags[0][0] > 10000) play.lags.shift();
+  let base = Infinity;
+  for (const [, l] of play.lags) if (l < base) base = l;
+  let due = t + base + PLAYOUT_MS;
+  const span = play.lastEmit ? Math.min(1000, Math.max(20, t - play.lastEmit)) : 200;
+  play.lastEmit = t;
+  // Never show frames out of order.
+  if (due < play.lastDue) due = play.lastDue;
+  // A step of the server clock, or a backlog: start again from this frame.
+  if (due - now > 3000 || play.queue.length > 40) {
+    play.lags = [[now, lag]];
+    play.queue.length = 0;
+    due = now;
+  }
+  play.lastDue = due;
+  play.queue.push({ f, due, span });
+}
+
+/** Make a frame the one on screen, and hand its history lines to the heatmaps. */
+function activate({ f, due, span }) {
+  const h = f.h;
+  const scope = `${h.stream.session_changes}:${h.class.key}:${h.transmitter.selected}:${h.geometry.chain}`;
+  if (S.scopeKey !== null && S.scopeKey !== scope) {
+    heat.waterfall.clear(); heat.doppler.clear();
+    S.dopplerRecord = null;
+    toast('Link or capture changed · history now describes the new scope');
+  }
+  S.scopeKey = scope;
+  S.frame = f;
+  fillClassSelect(h.class);
+  fillTransmitterSelect(h.transmitter);
+  fillChainSelects(h.geometry);
+  autoScaleOnce(f);
+  // History advances whether or not a heatmap is on screen.
+  ingestWaterfall(f, due, span);
+  ingestDoppler(f, due, span);
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  try {
+    let fresh = false;
+    while (play.queue.length && play.queue[0].due <= now) {
+      activate(play.queue.shift());
+      fresh = true;
     }
-  });
+    const f = S.frame;
+    if (!f || !S.settings) return;
+    const released = heat.waterfall.advance(now);
+    if (!$('tab-scope').classList.contains('on')) { dirty = false; return; }
+    const repaint = fresh || dirty;
+    dirty = false;
+
+    if ((released || repaint) && visiblePanels.has('p-waterfall')) {
+      heat.waterfall.setRamp(S.ramp);
+      heat.waterfall.render();
+    }
+    if ((S.dopplerSlide || repaint) && visiblePanels.has('p-doppler')) drawDoppler(now);
+    if (repaint) renderFrame(f);
+  } catch (e) {
+    // A render bug otherwise shows up as a frozen panel and nothing else —
+    // the console log is invisible unless devtools happen to be open. Say it
+    // once, out loud, then keep quiet so a per-frame fault cannot bury the
+    // screen in toasts.
+    console.error('render', e);
+    if (!S.renderErrorShown) {
+      S.renderErrorShown = true;
+      toast(`render failed: ${e.message}`, true);
+    }
+  }
+}
+
+/** Draw every panel that reads the frame as a whole (the heatmaps are apart). */
+function renderFrame(f) {
+  renderStrip(f);
+  renderCapture(f);
+  renderWaterfall(f);
+  renderDoppler(f);
+  for (const [id, draw] of [
+    ['metronome', renderMetronome], ['spectrum', renderSpectrum],
+    ['phase', renderPhase], ['cir', renderCir], ['constellation', renderConstellation],
+    ['chains', renderChains], ['tones', renderTones], ['rssi', renderRssi],
+    ['jitter', renderJitter], ['clocks', renderClocks], ['bandplan', renderBandplan],
+    ['ratio', renderRatio], ['tonestats', renderToneStats],
+    ['scattered', renderScattered], ['node', renderNode],
+    ['surround', renderSurround], ['imbalance', renderImbalance],
+    ['occupancy', renderOccupancy], ['ble', renderBle],
+  ]) if (visiblePanels.has(`p-${id}`)) draw(f);
+  renderTables(f);
+  renderLabels(f);
+  if (visiblePanels.has('p-nic')) renderNic(f);
 }
 
 // -------------------------------------------------------------- live socket
@@ -1723,6 +2183,16 @@ function connect() {
             n.disabled = !['c-ramp', 'c-phase'].includes(n.id);
             if (n.disabled) n.title = 'Shared public view: analysis settings are fixed to bound work on the recorder.';
           });
+          // Two controls are a viewer's to change. They move to the top bar,
+          // and the rail of fixed settings is not shown (see style.css).
+          const slot = $('public-controls');
+          for (const [id, label] of [['c-ramp', 'colour'], ['c-phase', 'phase']]) {
+            const control = $(id);
+            if (control.parentElement === slot) continue;
+            control.title = label === 'colour' ? 'colour ramp of the heatmaps' : 'phase view of the Phase panel';
+            control.setAttribute('aria-label', control.title);
+            slot.appendChild(control);
+          }
         }
         $('s-source').textContent = m.source;
         $('s-version').textContent = `csiscope ${m.csiscope_version} · csid ${m.csid_version}`;
@@ -1741,23 +2211,13 @@ function connect() {
     }
     // A server can emit its default view before acknowledging our restored
     // selection. That transient frame must not reset the previous link history.
+    // Decode always, even when the frame is dropped: the slow section travels
+    // once, and a frame that carries it must not be lost.
+    const f = decodeFrame(ev.data);
     if (S.awaitingSettings) return;
-    S.frame = decodeFrame(ev.data);
-    const h = S.frame.h;
-    const scope = `${h.stream.session_changes}:${h.class.key}:${h.transmitter.selected}:${h.geometry.chain}`;
-    if (S.scopeKey !== null && S.scopeKey !== scope) {
-      heat.waterfall.clear(); heat.doppler.clear();
-      S.dopplerRecord = null;
-      toast('Link or capture changed · history now describes the new scope');
-    }
-    S.scopeKey = scope;
     S.lastFrameAt = performance.now();
     setConn('live');
-    fillClassSelect(S.frame.h.class);
-    fillTransmitterSelect(S.frame.h.transmitter);
-    fillChainSelects(S.frame.h.geometry);
-    autoScaleOnce(S.frame);
-    scheduleRender();
+    enqueueFrame(f);
   };
 }
 
@@ -1785,8 +2245,9 @@ function autoScaleOnce(f) {
 
 function setConn(state) {
   const c = $('conn');
-  c.className = 'conn ' + (state === 'live' ? 'live' : state === 'stale' ? 'stale' : '');
-  c.textContent = S.settings?.paused && S.ws?.readyState === 1 ? 'paused' : state;
+  const cls = 'conn ' + (state === 'live' ? 'live' : state === 'stale' ? 'stale' : '');
+  if (c.className !== cls) c.className = cls;
+  setText(c, S.settings?.paused && S.ws?.readyState === 1 ? 'paused' : state);
 }
 
 // A live socket with no records looks exactly like a healthy one until you
@@ -1962,19 +2423,75 @@ function wireRail() {
   };
 }
 
-function togglePresent() {
-  document.body.classList.toggle('present');
-  $('btn-present').classList.toggle('on', document.body.classList.contains('present'));
+function togglePresent(on) {
+  // A click handler passes its event here. Only a boolean forces the state.
+  const present = document.body.classList.toggle('present',
+    typeof on === 'boolean' ? on : undefined);
+  $('btn-present').classList.toggle('on', present);
+  // The button stays on screen in presentation mode and says how to leave it.
+  $('btn-present').textContent = present ? 'exit' : 'present';
   setTimeout(scheduleRender, 60);
 }
 
 document.addEventListener('keydown', (e) => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === ' ' && S.settings) { e.preventDefault(); push({ paused: !S.settings.paused }); }
   else if (e.key === 'p' || e.key === 'P') togglePresent();
   else if (e.key === 'a' || e.key === 'A') $('btn-autoscale').click();
-  else if (e.key === 'Escape') document.body.classList.remove('present');
+  else if (e.key === 'Escape') togglePresent(false);
+  else if (VIEW_KEYS[e.key]) setView(VIEW_KEYS[e.key]);
 });
+
+// ------------------------------------------------------------------- views
+//
+// The scope held 25 panels in one scroll of 2.5 screens. It is three views
+// now, and the first one fits a screen. A panel that is not in the current
+// view is `display: none`, so the visibility observer stops drawing it.
+
+const VIEWS = {
+  now: ['scattered', 'rssi', 'surround', 'ble', 'waterfall', 'spectrum', 'doppler'],
+  channel: ['tones', 'ratio', 'tonestats', 'bandplan', 'phase', 'cir', 'constellation', 'chains',
+            'imbalance'],
+  diag: ['occupancy', 'nic', 'metronome', 'jitter', 'clocks', 'capture', 'node', 'labels', 'talkers', 'classes',
+         'mix', 'validation', 'stream'],
+};
+const VIEW_KEYS = { 1: 'now', 2: 'channel', 3: 'diag' };
+
+function setView(name) {
+  if (!VIEWS[name]) name = 'now';
+  document.body.dataset.view = name;
+  $('views').querySelectorAll('button').forEach((b) =>
+    b.classList.toggle('on', b.dataset.view === name));
+  el('main').scrollTop = 0;
+  if (location.hash.slice(1) !== name) history.replaceState(null, '', `#${name}`);
+  scheduleRender();
+}
+
+function wireViews() {
+  for (const [view, ids] of Object.entries(VIEWS)) {
+    for (const id of ids) $(`p-${id}`).dataset.view = view;
+  }
+  $('views').querySelectorAll('button').forEach((b) => {
+    b.onclick = () => setView(b.dataset.view);
+  });
+  window.addEventListener('hashchange', () => setView(location.hash.slice(1)));
+  setView(location.hash.slice(1));
+}
+
+/**
+ * Collapse a panel that has nothing to show to one line that says why.
+ *
+ * An empty axis takes the space of a plot and reads as a fault. `reason` is a
+ * sentence, or a false value to show the panel again.
+ */
+function setEmpty(panelId, reason) {
+  const p = $(panelId);
+  const sub = el('.sub', p);
+  if (sub._standing === undefined) sub._standing = sub.textContent;
+  p.classList.toggle('empty', !!reason);
+  setText(sub, reason || sub._standing);
+}
 
 // -------------------------------------------------------------------- tabs
 
@@ -1985,6 +2502,7 @@ function wireTabs() {
       document.querySelectorAll('.tab').forEach((t) =>
         t.classList.toggle('on', t.id === `tab-${b.dataset.tab}`));
       document.body.classList.toggle('no-rail', b.dataset.tab !== 'scope');
+      $('views').hidden = b.dataset.tab !== 'scope';
       if (b.dataset.tab === 'node') loadNode();
       if (b.dataset.tab === 'scope') scheduleRender();
     };
@@ -2144,8 +2662,10 @@ setupHelp();
 setupPanels();
 wireRail();
 wireTabs();
+wireViews();
 wireNode();
 connect();
+requestAnimationFrame(tick);
 new ResizeObserver(() => scheduleRender()).observe(document.body);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {

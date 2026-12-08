@@ -171,7 +171,9 @@ main { flex: 1; min-width: 0; overflow: auto; }
 .panel .title   { font-size: 11.5px; font-weight: 600; letter-spacing: .02em; white-space: nowrap; }
 .panel .readout { grid-column: 2; grid-row: 1; justify-self: end;
                   font: 10.5px var(--mono); color: var(--accent-2);
-                  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+                  /* `pre`, not `nowrap`: numbers are padded with spaces to a fixed
+                     width so the text does not move when a digit is added. */
+                  white-space: pre; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .panel .sub     { grid-column: 1 / -1; grid-row: 2; font-size: 10px; color: var(--muted);
                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -351,3 +353,63 @@ body.present #topbar { min-height: 54px; }
   #statusbar { overflow: hidden; white-space: nowrap; }
   #statusbar #s-session, #statusbar #s-skip, #statusbar #s-version { display: none; }
 }
+
+/* ------------------------------------------------------------------- views */
+
+/* Three views replace the one long scroll. The tab names are the headings
+   now, so the group heads inside the grid are not shown. */
+#tab-scope .grid > .group-head { display: none; }
+body[data-view="now"]     #tab-scope .panel:not([data-view="now"]),
+body[data-view="channel"] #tab-scope .panel:not([data-view="channel"]),
+body[data-view="diag"]    #tab-scope .panel:not([data-view="diag"]) { display: none; }
+.tabs.views button.on { border-bottom-color: var(--accent-2); }
+/* The strip has less room beside the view tabs. A tile keeps its width, and
+   the strip cuts the tiles that do not fit: a squeezed tile wrote its value
+   over the next one. */
+.tile { flex: none; }
+
+/* "Now" is one screen with no scroll, wherever the screen is large enough:
+   the estimate, signal strength and the transmitters on the first row, the
+   waterfall, the spectrum and the Doppler image on the second. */
+@media (min-width: 1101px) and (min-height: 620px) {
+  body[data-view="now"] #tab-scope.on { height: 100%; }
+  body[data-view="now"] #tab-scope .grid {
+    height: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: repeat(4, minmax(0, 1fr));
+  }
+  body[data-view="now"] #tab-scope .panel { height: auto; min-height: 0; }
+  /* Four half-rows. The surroundings (Wi-Fi transmitters, then Bluetooth
+     devices) share the last column of the upper half. */
+  body[data-view="now"] #p-scattered { grid-column: 1 / span 2; grid-row: 1 / span 2; }
+  body[data-view="now"] #p-rssi      { grid-column: 3; grid-row: 1 / span 2; }
+  body[data-view="now"] #p-surround  { grid-column: 4; grid-row: 1; }
+  body[data-view="now"] #p-ble       { grid-column: 4; grid-row: 2; }
+  body[data-view="now"] #p-waterfall { grid-column: 1 / span 2; grid-row: 3 / span 2; }
+  body[data-view="now"] #p-spectrum  { grid-column: 3; grid-row: 3 / span 2; }
+  body[data-view="now"] #p-doppler   { grid-column: 4; grid-row: 3 / span 2; }
+}
+
+/* A panel with nothing to show is its title and one sentence. */
+.panel.empty { height: auto; align-self: start; }
+.panel.empty canvas, .panel.empty .scroll, .panel.empty .legend-row,
+.panel.empty .verdict { display: none; }
+.panel.empty .sub { white-space: normal; padding-bottom: 3px; }
+
+/* The pointer readout of a plot (`Panel.hover`). */
+.panel { position: relative; }
+.panel canvas.hover { position: absolute; flex: none; pointer-events: none; }
+
+/* The shared public view: every analysis setting is fixed by the server, so
+   the rail of disabled controls is not shown. The two controls a viewer can
+   change sit in the top bar. */
+.public-view #rail, .public-view #tabs, .public-view #btn-settings { display: none; }
+#public-controls { display: flex; gap: 6px; }
+#public-controls:empty { display: none; }
+#public-controls select {
+  background: var(--panel-2); color: var(--ink); border: 1px solid var(--line-2);
+  font: 11px var(--mono); padding: 2px 4px; max-width: 150px;
+}
+
+/* Presentation mode keeps one button: the way out. */
+body.present #topbar .actions > #btn-present { display: inline-block; }

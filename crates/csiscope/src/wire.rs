@@ -552,6 +552,96 @@ pub struct ScatteredInfo {
     pub links: Vec<ScatteredLink>,
 }
 
+/// One transmitter the antennas hear (`surround.rs`).
+///
+/// Its history travels in the slow section as `sr_t` (seconds before
+/// `SurroundInfo::t_end_s`), `sr_a` and `sr_b` (mean dBm per bin on receive
+/// chain 0 and 1, NaN for a gap); `offset` and `points` locate this one.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct SurroundLink {
+    pub mac: Mac,
+    pub offset: usize,
+    pub points: usize,
+    /// Records since the console started.
+    pub records: u64,
+    /// Records per second in the newest closed bin.
+    pub rate_hz: f64,
+    /// Seconds between this transmitter's newest record and the newest record
+    /// on the channel.
+    pub age_s: f64,
+    /// Newest closed bin, dBm per chain; `None` without a reading.
+    pub last_dbm: [Option<f32>; 2],
+    /// Lowest and highest bin value over the history, both chains.
+    pub min_dbm: Option<f32>,
+    pub max_dbm: Option<f32>,
+}
+
+/// Signal strength per transmitter and receive chain over the last hour.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct SurroundInfo {
+    pub bin_s: u64,
+    /// Unix seconds of the newest bin start over the links sent.
+    pub t_end_s: u64,
+    /// Transmitters tracked; `links` holds the busiest of them.
+    pub heard: usize,
+    pub links: Vec<SurroundLink>,
+}
+
+/// Channel occupancy from csid's per-minute airtime file (`airtime.rs`).
+///
+/// The history travels in the slow section as `oc_t` (minutes before the
+/// newest minute), `oc_inj` and `oc_other` (percent of the minute that decoded
+/// frames of the injector, and of anybody else, were on air).
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct OccupancyInfo {
+    /// The file exists and names a minute.
+    pub available: bool,
+    /// The newest minute is too old to describe the current capture.
+    pub stale: bool,
+    /// Seconds since the end of the newest minute.
+    pub age_s: Option<u64>,
+    pub minute_start_s: u64,
+    pub injector_pct: f64,
+    pub other_pct: f64,
+    pub known_frames: u64,
+    pub unknown_frames: u64,
+    /// Median radiotap signal of the newest minute, dBm, per antenna.
+    pub injector_dbm: [Option<f32>; 2],
+    pub other_dbm: [Option<f32>; 2],
+    pub points: usize,
+}
+
+/// Bluetooth devices in range, from csid's live scan summary (`blefile.rs`).
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct BleLiveInfo {
+    /// The file exists and this build knows its schema.
+    pub available: bool,
+    /// The newest heartbeat is too old: the scan stopped.
+    pub stale: bool,
+    pub age_s: Option<u64>,
+    /// Distinct pseudonyms in the interval: an upper bound on devices.
+    pub devices: u64,
+    pub interval_s: f64,
+    pub rssi_median_dbm: Option<f64>,
+    /// Advertisements per second.
+    pub rate_hz: f64,
+    pub hist_lo_dbm: i32,
+    pub hist_step_db: i32,
+    /// Pseudonyms per bin of their strongest RSSI in the interval.
+    pub hist: Vec<u32>,
+}
+
+/// The radio as the host sees it (`nicfile.rs`).
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct NicInfo {
+    /// The file exists and names a wireless interface.
+    pub available: bool,
+    /// Seconds since the file was last written.
+    pub file_age_s: Option<u64>,
+    #[serde(flatten)]
+    pub reading: crate::nicfile::Reading,
+}
+
 /// The node's own state from the sparse `NodeState` ticks (`node.rs`).
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct NodeInfo {
@@ -608,6 +698,10 @@ pub struct SensingInfo {
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct SharedHeader {
     pub scattered: ScatteredInfo,
+    pub surround: SurroundInfo,
+    pub occupancy: OccupancyInfo,
+    pub nic: NicInfo,
+    pub ble_live: BleLiveInfo,
     pub node: NodeInfo,
     pub labels: FrameLabels,
     pub waterfall: WaterfallInfo,
@@ -664,6 +758,30 @@ pub struct ClientHeader {
     pub wf_rows: usize,
     pub u8: ArrayMap,
     pub n_u8: usize,
+    /// Unix milliseconds at which the server assembled this frame.
+    ///
+    /// The server assembles frames on an even tick, but the network delivers
+    /// them in bursts (monad04 through the intranet proxy, 2026-12-07: median
+    /// gap 156 ms, p95 530 ms at a 200 ms tick). The browser paces its display
+    /// on differences of this clock instead of on arrival time. Only
+    /// differences are used, so a node without an RTC is not a problem.
+    pub emit_ms: u64,
+    /// The slow section, when this frame carries it (see [`SlowHeader`]).
+    pub slow: Option<SlowHeader>,
+}
+
+/// Arrays that change far more slowly than the frame rate.
+///
+/// The scattered-power series changes once per 30-s block, and it was 35 % of
+/// every public frame. It now travels in a trailing f32 section that a client
+/// receives once and again only when `rev` changes; the browser keeps the last
+/// copy. `f32` maps names to `[element_offset, element_count]` inside that
+/// section, which starts at the first 4-byte boundary after the u8 section.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct SlowHeader {
+    pub rev: u64,
+    pub n_f32: usize,
+    pub f32: ArrayMap,
 }
 
 /// Serialise `shared` as a JSON object *body*: the braces removed, ready to be

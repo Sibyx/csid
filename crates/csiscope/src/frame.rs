@@ -6,7 +6,13 @@
 //!
 //! ```text
 //! [u32 LE header_len][header JSON, space-padded][f32 section LE][u8 section]
+//! [zero padding to 4 bytes][slow f32 section LE]      <- only when `slow` is set
 //! ```
+//!
+//! The trailing slow section holds arrays that change far more slowly than the
+//! frame rate (the scattered-power series, once per 30-s block). A client gets
+//! it on its first frame and again when its revision changes, and the header
+//! field `slow` says when it is present (`wire::SlowHeader`).
 //!
 //! The header is padded so the f32 section starts 4-byte aligned — a browser
 //! cannot build a `Float32Array` view over a misaligned offset. Every array is
@@ -274,6 +280,12 @@ pub struct SharedFrame {
     pub f32_bytes: Vec<u8>,
     pub n_f32: usize,
     pub plan: WaterfallPlan,
+    /// The slow f32 section (`wire::SlowHeader`), in wire order, with its map
+    /// and a revision that changes exactly when the bytes or the map do.
+    pub slow_f32: Vec<u8>,
+    pub slow_map: crate::wire::ArrayMap,
+    pub slow_n: usize,
+    pub slow_rev: u64,
 }
 
 /// Accumulates the named `f32` arrays of one frame.
@@ -337,6 +349,14 @@ pub fn encode(client: &ClientHeader, shared: &SharedFrame, u8s: &[u8], out: &mut
     out.extend_from_slice(&header);
     out.extend_from_slice(&shared.f32_bytes);
     out.extend_from_slice(u8s);
+    // The slow section travels only when the client header announces it, and
+    // starts on a 4-byte boundary for the same typed-array reason as above.
+    if client.slow.is_some() {
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&shared.slow_f32);
+    }
 }
 
 /// Quantise dB values into the `[db_min, db_max]` byte range used by the
@@ -417,6 +437,54 @@ mod tests {
             f32_bytes: section.bytes().to_vec(),
             n_f32: section.len(),
             plan: WaterfallPlan::default(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_slow_section_travels_only_when_announced_and_is_aligned() {
+        let mut section = F32Section::default();
+        section.push("amp_db", &[1.0]);
+        let mut slow = F32Section::default();
+        slow.push("sp_v", &[7.0, 8.0]);
+        let mut shared = shared_with(&section);
+        shared.slow_f32 = slow.bytes().to_vec();
+        shared.slow_map = slow.map().clone();
+        shared.slow_n = slow.len();
+
+        // Every residue of the u8 section, so the padding is exercised.
+        for n_u8 in 0..5usize {
+            let u8s = vec![9u8; n_u8];
+            let mut client = ClientHeader {
+                t: "frame",
+                n_u8,
+                ..Default::default()
+            };
+            let mut without = Vec::new();
+            encode(&client, &shared, &u8s, &mut without);
+
+            client.slow = Some(crate::wire::SlowHeader {
+                rev: 1,
+                n_f32: shared.slow_n,
+                f32: shared.slow_map.clone(),
+            });
+            let mut with = Vec::new();
+            encode(&client, &shared, &u8s, &mut with);
+
+            let hlen = u32::from_le_bytes(with[0..4].try_into().unwrap()) as usize;
+            let header: serde_json::Value = serde_json::from_slice(&with[4..4 + hlen]).unwrap();
+            assert_eq!(header["slow"]["f32"]["sp_v"], serde_json::json!([0, 2]));
+            let mut at = 4 + hlen + 4 + n_u8;
+            at += (4 - at % 4) % 4;
+            assert_eq!(with.len(), at + 8, "u8 length {n_u8}");
+            let v: Vec<f32> = with[at..]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(v, vec![7.0, 8.0]);
+
+            let hlen0 = u32::from_le_bytes(without[0..4].try_into().unwrap()) as usize;
+            assert_eq!(without.len(), 4 + hlen0 + 4 + n_u8, "nothing trails");
         }
     }
 
@@ -465,6 +533,7 @@ mod tests {
                 f32_bytes: section.bytes().to_vec(),
                 n_f32: section.len(),
                 plan: WaterfallPlan::default(),
+                ..Default::default()
             };
             let mut buf = Vec::new();
             encode(

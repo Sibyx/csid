@@ -715,6 +715,7 @@ mod linux {
         let mut last_report = Instant::now();
         let mut observations = 0u64;
         let mut reported = 0u64;
+        let mut live_write_failed = false;
         let outcome = (|| -> Result<()> {
             while !stop.load(Ordering::Relaxed) {
                 log.rotate_if_due()?;
@@ -730,9 +731,32 @@ mod linux {
                     // Same fields as the in-session `ble scanning` line, so one
                     // set of recording rules reads both. `observations` counts
                     // from service start; `devices_total` from the segment's salt.
-                    let rate_hz =
-                        (observations - reported) as f64 / last_report.elapsed().as_secs_f64();
+                    let interval_s = last_report.elapsed().as_secs_f64();
+                    let rate_hz = (observations - reported) as f64 / interval_s;
+                    let hist = log.interval_histogram();
                     let snap = log.take_interval();
+                    // The same heartbeat for a live reader (`ble_live`): one
+                    // count and one histogram, no identifier. It fails soft,
+                    // and says so once, because a scan must not stop over it.
+                    let live = crate::ble_live::Summary {
+                        schema: crate::ble_live::SCHEMA.into(),
+                        unix_s: now_unix_ns() / 1_000_000_000,
+                        interval_s,
+                        devices: snap.devices,
+                        rssi_median_dbm: snap.rssi_median,
+                        rate_hz,
+                        hist_lo_dbm: crate::ble::HIST_LO_DBM,
+                        hist_step_db: crate::ble::HIST_STEP_DB,
+                        hist: hist.to_vec(),
+                    };
+                    if let Err(e) = crate::ble_live::write(Path::new(crate::ble_live::PATH), &live)
+                    {
+                        if !live_write_failed {
+                            live_write_failed = true;
+                            tracing::warn!(error = %e, path = crate::ble_live::PATH,
+                                "the live BLE summary cannot be written; the scan continues");
+                        }
+                    }
                     tracing::info!(
                         observations,
                         rate_hz,

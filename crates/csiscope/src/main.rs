@@ -67,6 +67,23 @@ struct Cli {
     #[arg(long, default_value = "/run/csid/status.json")]
     status: PathBuf,
 
+    /// `csid`'s per-minute airtime file, read for the channel occupancy.
+    ///
+    /// csid writes it into the node_exporter textfile directory. Absent on a
+    /// host that is not a fleet node; the panel then says so.
+    #[arg(long, default_value = csiscope::airtime::DEFAULT_PATH)]
+    airtime: PathBuf,
+
+    /// The fleet's NIC telemetry file, read for the radio's firmware, die
+    /// temperature, tuned channel and the node's own network link.
+    #[arg(long, default_value = csiscope::nicfile::DEFAULT_PATH)]
+    nic_telemetry: PathBuf,
+
+    /// The live summary `csid-ble` writes at each scan heartbeat, read for the
+    /// Bluetooth devices in range. Absent with a csid that does not write it.
+    #[arg(long, default_value = csid::ble_live::PATH)]
+    ble_live: PathBuf,
+
     /// Directory holding per-experiment configuration files.
     #[arg(long, default_value = DEFAULT_EXPERIMENT_DIR)]
     experiments: PathBuf,
@@ -165,6 +182,9 @@ fn run(cli: Cli) -> Result<()> {
         status,
     );
     ingest::spawn(source, hub.clone())?;
+    csiscope::airtime::spawn(hub.clone(), cli.airtime.clone());
+    csiscope::nicfile::spawn(hub.clone(), cli.nic_telemetry.clone());
+    csiscope::blefile::spawn(hub.clone(), cli.ble_live.clone());
 
     if let Some(url) = &cli.uplink {
         let node = match &cli.uplink_node {

@@ -161,6 +161,12 @@ impl ContinuousLog {
         Ok(())
     }
 
+    /// Pseudonyms of the open interval by strongest RSSI. Call it before
+    /// [`ContinuousLog::take_interval`], which starts the next interval.
+    pub fn interval_histogram(&self) -> [u32; ble::HIST_BINS] {
+        self.stats.histogram()
+    }
+
     /// The heartbeat's view of the interval just elapsed.
     pub fn take_interval(&mut self) -> IntervalSnapshot {
         self.stats.take()

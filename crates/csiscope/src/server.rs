@@ -208,9 +208,13 @@ async fn public_ws_upgrade(ws: WebSocketUpgrade, State(app): State<Shared>) -> R
 
 /// One bounded, shared analysis for public viewers. Pause affects delivery
 /// only; no browser can select an expensive new analysis or touch the radio.
+///
+/// 10 frames a second since 2026-12-07 (5 before). The analysis is shared, so
+/// the rate costs one analysis per tick whatever the audience, and the
+/// scattered-power series no longer travels on every frame.
 fn public_settings(paused: bool) -> ViewSettings {
     ViewSettings {
-        fps: 5.0,
+        fps: 10.0,
         paused,
         ..ViewSettings::default()
     }
@@ -245,10 +249,10 @@ fn public_frame(bytes: &[u8]) -> Vec<u8> {
     }
     alias(&mut h["record"]["src_mac"], aliases);
     alias(&mut h["transmitter"]["selected"], aliases);
-    for key in ["talkers", "transmitter", "scattered"] {
+    for key in ["talkers", "transmitter", "scattered", "surround"] {
         let rows = match key {
             "transmitter" => &mut h[key]["available"],
-            "scattered" => &mut h[key]["links"],
+            "scattered" | "surround" => &mut h[key]["links"],
             _ => &mut h[key],
         };
         if let Some(rows) = rows.as_array_mut() {
@@ -488,6 +492,7 @@ mod tests {
                 "available": [{"mac": "de:ad:be:ef:00:01"}]},
             "talkers": [{"mac": "de:ad:be:ef:00:02"}], "n_f32": 2,
             "scattered": {"links": [{"mac": "de:ad:be:ef:00:01", "points": 3}]},
+            "surround": {"links": [{"mac": "de:ad:be:ef:00:02", "points": 5}]},
             "labels": {"sensing": {"labelled": 4, "last_setup_id": 4242,
                 "last_instance_id": 1717171717}}
         }))
@@ -514,6 +519,8 @@ mod tests {
         // One transmitter keeps one alias across the panels that name it.
         assert_eq!(v["scattered"]["links"][0]["mac"], v["record"]["src_mac"]);
         assert_eq!(v["scattered"]["links"][0]["points"], 3);
+        assert_eq!(v["surround"]["links"][0]["mac"], v["talkers"][0]["mac"]);
+        assert_eq!(v["surround"]["links"][0]["points"], 5);
         assert!(!text.contains("4242") && !text.contains("1717171717"));
         assert_eq!(v["labels"]["sensing"]["labelled"], 4);
     }
@@ -524,7 +531,7 @@ mod tests {
             super::public_settings(false).view_key(),
             super::public_settings(true).view_key()
         );
-        assert_eq!(super::public_settings(false).fps, 5.0);
+        assert_eq!(super::public_settings(false).fps, 10.0);
         assert!(!INDEX_HTML.contains("tab-help"));
     }
 

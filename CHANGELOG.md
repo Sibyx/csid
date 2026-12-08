@@ -16,11 +16,26 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
+A minor release: node state on live records, a live summary of the BLE scan
+(one new schema identifier, `csid-ble-live/1`), and a reworked csiscope. No
+existing field changes its meaning.
+
 The live stream changes; the files do not. `capture.raw`, the exported
 `.csiq`, the sidecar (node state stays in `summary.node_state`) and every schema
 identifier are unchanged, so the archive cannot tell a session captured under
 this build from 0.8.1 except by `csid_version` — which is the argument for
 releasing it under its own number.
+
+One new runtime file: the continuous BLE scan writes `/run/csid/ble.json`. It
+is not part of a session and is never shipped. The csiscope frame between its
+server and its page changed (`emit_ms`, the `slow` section); both ship in one
+binary, so only a cached page can meet the other version.
+
+Everything below under csiscope was checked on a Mac against a replay of a
+monad04 capture of 2026-12-06 and against files in the fleet's format. None of
+it has run on a node.
 
 ### Added
 
@@ -35,6 +50,101 @@ releasing it under its own number.
   stream uplink forwards the same records, so NATS listeners get the readings
   too. Unit-tested hand-over and live-datagram round trip; not yet run on a
   node.
+- **A live summary of the continuous BLE scan** (`ble_live.rs`, schema
+  `csid-ble-live/1`). At its existing 10-second heartbeat the scan writes
+  `/run/csid/ble.json` atomically: the number of address labels in the
+  interval, the RSSI median, the advertisement rate, and a histogram of the
+  labels by their strongest RSSI in 5 dB bins from −100 dBm
+  (`IntervalStats::histogram`). The document holds no pseudonym, no address
+  and no vendor. The count is an upper bound on devices, as the heartbeat's
+  always was. A failed write is logged once and the scan continues. Before
+  this the heartbeat reached the journal only, and the archive reaches a
+  reader when a segment seals. Linux build and tests in `rust:1`; no real scan
+  has written the file yet.
+- **csiscope: frames are shown on the server's clock** (`emit_ms`, the
+  playout queue in `ui/app.js`). Measured on monad04 through the intranet
+  proxy on 2026-12-07 (389 s, 5 frames a second): the browser painted at
+  120 Hz with no long task, the server assembled frames evenly (32 to 51
+  records each), and the gap between arrivals had a median of 156 ms, a 95th
+  percentile of 530 ms and a 99th of 842 ms. The page painted each frame on
+  arrival, so the waterfall jumped and stood still. Each frame now carries the
+  server time of its assembly; the page shows frames 700 ms behind that clock
+  and releases the waterfall rows of a frame evenly over the frame's own
+  interval. With jitter injected in the browser (arrival gaps p95 578 ms, max
+  990 ms) the gap between released rows had a median of 7.9 ms and a 95th
+  percentile of 9.9 ms. The cost is a display about 0.7 to 0.9 s behind the
+  channel. Which hop makes the bursts is not known.
+- **csiscope: signal strength over one hour, per transmitter and antenna**
+  (`surround.rs`). RSSI of every record in 5-second bins, fed from ingest, 32
+  transmitters at most. Three panels read it: *Signal strength* (both antennas
+  of the selected transmitter), *Antenna imbalance* (antenna 0 minus
+  antenna 1) and *Transmitters in range* (the eight busiest transmitters on
+  one dBm axis, newest bin and one-hour range). Only transmitters that
+  produce CSI records are seen, and the panel says so. A chain that reports
+  −127 dBm is a gap, not a value. The public view aliases these MACs like
+  every other MAC.
+- **csiscope: channel occupancy** (`airtime.rs`, `--airtime`). Reads the
+  `csid_airtime.prom` that csid writes once a minute: injector airtime against
+  everybody else's, as a share of the minute on a logarithmic axis, two hours
+  kept, with the radiotap RSSI median per antenna in the tooltip. A lower
+  bound, since only decoded frames count. csid leaves the file behind when a
+  capture ends, so a minute older than 200 s collapses the panel instead of
+  showing as current. The parser is tested on the text monad04 served on
+  2026-12-07.
+- **csiscope: radio hardware** (`nicfile.rs`, `--nic-telemetry`). Reads the
+  fleet's `nic_telemetry.prom`: driver, firmware, kernel module and chip
+  temperature of the radio that produces the CSI, the channel, width and
+  transmit power the driver reports (flagged when the records name another
+  channel), regulatory domain, rfkill, and the state of the node's own network
+  link. The radio-temperature tile falls back to this file when no node tick
+  has arrived. The BSSID and SSID of the network link are never read.
+- **csiscope: Bluetooth devices in range** (`blefile.rs`, `--ble-live`). Reads
+  the scan summary above: the histogram and the count, beside the Wi-Fi
+  transmitters. A summary older than 35 s collapses the panel. A test pins
+  that csiscope reads the file csid's own writer produces. Checked with a
+  hand-written file only.
+- **csiscope: the pointer shows axis values on every line plot**, on an
+  overlay drawn at the display rate. It is the position of the pointer on the
+  axes, not the nearest data point.
+
+### Changed
+
+- **csiscope: the public view runs at 10 frames a second** (5 before). The
+  analysis is shared, so the rate costs one analysis per tick whatever the
+  audience. Its cost on a capturing node is not measured.
+- **csiscope: slow arrays leave the per-frame payload** (`wire::SlowHeader`).
+  The scattered-power series was 11.5 KB of each 32.8 KB public frame on
+  monad04 and changes once per 30-s block. It, the signal-strength history and
+  the occupancy history now travel in a trailing f32 section that a client
+  gets on its first frame and again only when a revision hash changes. The
+  frame contract test reads these arrays under `slow.f32.*`.
+- **csiscope: the scope is three views** — Now, Channel, Diagnostics (keys 1,
+  2, 3; the choice is in the URL hash) — in place of one scroll of 2.5 screens
+  with four group headings. Now is laid out as one screen from 1101 × 620 px
+  upward (checked without a scroll at 1728 × 941 and 1280 × 800). A panel
+  outside the current view is not drawn. The top strip has less room beside
+  the view tabs, so a tile keeps its width and the strip cuts the last ones.
+- **csiscope: the public view has no rail.** The server fixes every analysis
+  setting there, so 14 of 16 rail controls were disabled. The two a viewer can
+  change (colour ramp, phase view) are in the top bar.
+- **csiscope: a panel with nothing to show is its title and one sentence**
+  (node state without a tick, the band plan outside 2.4 GHz, and every new
+  panel without its source) instead of an empty axis.
+- **csiscope: axis titles are in the plot margins.** They were drawn inside
+  the plot area, over the RSSI lines and the metronome bars.
+- **csiscope: the page writes text and markup only when they change**, and
+  three readouts pad their numbers to a fixed width. On the replay: 74 DOM
+  changes a second against about 260 on the deployed 0.8.1, and 4.7 layout
+  shifts a minute against about 100. The two figures come from different
+  captures, so they are an indication, not a controlled comparison. Table
+  clicks moved to one delegated listener per table.
+
+### Fixed
+
+- **csiscope: presentation mode hid its own exit.** The button now stays on
+  screen and reads `exit`; Escape still leaves the mode.
+- **csiscope: the colour-ramp legend reallocated its canvas on every frame.**
+  It redraws when its ramp, limits or size change.
 
 ## [0.8.1] - 2026-12-06
 

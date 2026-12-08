@@ -168,6 +168,7 @@ fn accept(hub: &Hub, bytes: &[u8]) {
     // of a link's frames, and a tick of node state rides on one record only.
     hub.scattered.offer(&rec);
     hub.node.offer(&rec);
+    hub.surround.offer(&rec);
     hub.push(Sample {
         session_uid: dg.session_uid,
         seq: dg.seq,

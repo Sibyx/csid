@@ -46,6 +46,7 @@
 pub mod airtime;
 pub mod ble;
 pub mod ble_continuous;
+pub mod ble_live;
 pub mod burst;
 pub mod caps;
 pub mod census;

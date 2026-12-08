@@ -17,6 +17,13 @@
     <button data-tab="node">Node</button>
   </nav>
 
+  <!-- The scope is three views, so each fits a screen. Keys 1, 2, 3. -->
+  <nav class="tabs views" id="views" aria-label="scope view">
+    <button data-view="now" class="on" title="the link right now: estimate, signal strength, channel, motion, who transmits (1)">Now</button>
+    <button data-view="channel" title="the channel response in detail: tones, phase, delay, chains (2)">Channel</button>
+    <button data-view="diag" title="timing, record labels, extraction checks and stream health (3)">Diagnostics</button>
+  </nav>
+
   <div class="strip" id="strip">
     <div class="tile" id="tile-yield" title="records that carried a channel estimate, over frames the radio delivered — an empty census is not evidence of a quiet channel"><span class="k">yield</span><span class="v" id="t-yield">—</span></div>
     <div class="tile" id="tile-empty" title="share of this window's records that arrived with an all-zero I/Q matrix — delivered, but not a measurement"><span class="k">empty</span><span class="v" id="t-empty">—</span></div>
@@ -34,6 +41,9 @@
 
   <div class="actions">
     <button id="btn-settings" aria-controls="rail" aria-expanded="false">controls</button>
+    <!-- The shared public view has two controls a viewer can change. They move
+         here from the rail, and the rail is not shown. -->
+    <span id="public-controls"></span>
     <span class="conn" id="conn" title="live stream">offline</span>
     <button id="btn-pause" title="freeze the analysis (space)">pause</button>
     <button id="btn-present" title="presentation mode (P)">present</button>
@@ -161,11 +171,56 @@
         <div class="scroll under"><table id="tbl-scattered"></table></div>
       </figure>
 
-      <figure class="panel" id="p-rssi">
+      <figure class="panel" id="p-rssi" data-help="How to read: each line is one receive antenna (chain). The x axis is time before the newest 5-second bin, up to one hour. The y axis is received signal strength in dBm: higher is stronger, and 3 dB is a factor of two in power. Each point is the mean of the dBm readings of the selected transmitter in one 5-second bin. A gap is a bin with no reading on that antenna. The y axis follows the data, with a span of at least 10 dB, so a steady link is a flat line and not noise. RSSI is the only absolute level in the console: the channel response |H| is relative to the gain control. Until two bins have closed, the panel shows the readings of the analysis window instead (about one second).">
         <figcaption>
-          <span class="title">RSSI</span>
-          <span class="sub">per chain · the only absolute amplitude anchor (|H| is AGC-relative)</span>
+          <span class="title">Signal strength</span>
+          <span class="sub" id="sub-rssi">RSSI per antenna, dBm · selected transmitter · 5-s bins · last hour</span>
           <span class="readout" id="r-rssi"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel" id="p-surround" data-help="How to read: one row per transmitter that produced CSI records, the busiest first, eight at most. The x axis is received signal strength in dBm: a mark further right is a stronger signal, which for a fixed transmit power means a shorter or clearer path. The two marks of a row are the two receive antennas, from the newest 5-second bin. The grey bar is the range of that transmitter over the last hour, both antennas. The selected transmitter (the one every other panel describes) has a brighter label. The text of a row gives the address, the record rate and the time since its last record. Limits: this is not a map and has no direction, because two antennas cannot measure an angle. A transmitter whose frames give no CSI record (most 2.4 GHz traffic) is not listed, so an absent row is not a silent station. In the shared public view the addresses are aliases.">
+        <figcaption>
+          <span class="title">Transmitters in range</span>
+          <span class="sub">who the antennas hear, and how strongly · newest 5-s bin · bar: range over the last hour</span>
+          <span class="readout" id="r-surround"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel" id="p-ble" data-help="How to read: each bar is a number of Bluetooth Low Energy devices. The x axis is signal strength in dBm, in steps of 5 dB: a bar further right holds devices with a stronger signal, which usually means nearer. A device is placed by the strongest advertisement it sent in the last 10 seconds. The number in the corner is the total. Limits: the total counts address labels, not devices. A phone changes its private address about every 15 minutes, and a device that changes inside the interval is counted twice, so the total is an upper bound. A device that does not advertise is not seen. Signal strength depends on walls and bodies as well as on distance. The panel holds no address and no device name. Source: the continuous scan of this node, once per 10 seconds.">
+        <figcaption>
+          <span class="title">Bluetooth devices in range</span>
+          <span class="sub">devices per 5 dB of their strongest signal · last 10 s · the total is an upper bound</span>
+          <span class="readout" id="r-ble"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel" id="p-occupancy"data-help="How to read: each point is one minute. The y axis is the share of that minute in which frames were on air, on a logarithmic scale, because the two lines differ by a factor of a hundred or more. Blue is the lab injector and orange is every other transmitter. The numbers are a lower bound on how busy the channel was: they count only frames the radio decoded, so a frame it could not decode and energy that is not Wi-Fi are not in them. A minute with no airtime at all is drawn at the bottom of the axis (0.001 % or less). The readout also gives the median signal of those frames per antenna, from the radiotap header. That signal covers every decoded frame, so it also describes transmitters that give no CSI record. Source: the file csid writes once a minute for node_exporter. The panel updates once a minute.">
+        <figcaption>
+          <span class="title">Channel occupancy</span>
+          <span class="sub">share of each minute with decoded frames on air, % (log) · a lower bound · last 2 h</span>
+          <span class="readout" id="r-occupancy"></span>
+        </figcaption>
+        <canvas></canvas>
+      </figure>
+
+      <figure class="panel" id="p-nic" data-help="What the host knows about the radio, read from the file the node writes for its metrics. The first group is the radio that produces the CSI: its driver and firmware, the temperature of the chip, and the channel, width and transmit power the driver reports. Compare the tuned channel with the channel in the status bar: the records carry their own channel number, and the two must agree. The second group is the other radio of the node, which carries its network link: its signal and failed transmissions describe the path this page travels, not the measurement. The file age tells how old these values are. The name of the network is not shown.">
+        <figcaption>
+          <span class="title">Radio hardware</span>
+          <span class="sub">the CSI radio and the node's network link, as the host reports them</span>
+          <span class="readout" id="r-nic"></span>
+        </figcaption>
+        <div class="scroll"><table id="tbl-nic"></table></div>
+      </figure>
+
+      <figure class="panel" id="p-imbalance" data-help="How to read: the line is the signal strength of antenna 0 minus antenna 1, in dB, for the selected transmitter, in 5-second bins over the last hour. Zero (the dashed line) means the two antennas receive the same level. A constant offset is the geometry of the two antennas and their cables. A change of the offset means the propagation changed for one antenna and not for the other: something moved near the receiver, or an antenna or cable was disturbed. A gap is a bin in which one antenna had no reading.">
+        <figcaption>
+          <span class="title">Antenna imbalance</span>
+          <span class="sub">RSSI of antenna 0 minus antenna 1, dB · selected transmitter · 5-s bins · last hour</span>
+          <span class="readout" id="r-imbalance"></span>
         </figcaption>
         <canvas></canvas>
       </figure>
