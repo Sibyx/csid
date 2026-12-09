@@ -91,6 +91,14 @@ pub struct DhcpLease {
 /// `dnsmasq` as a DHCP-only server on `iface`: no DNS (`--port=0`), an empty
 /// router and DNS option, so a client gets an address and no default route,
 /// and `--quiet-dhcp`, so no transaction (with its hostname) is logged.
+///
+/// Privileges: dnsmasq started as root drops to `--user` and `--group`. With
+/// `--user=root` it keeps its uid, but any named group makes it call
+/// `setgroups`/`setgid`, which need `CAP_SETGID`. `csid@.service` bounds the
+/// unit to four capabilities without it, so `--group=root` failed with
+/// "failed to change group-id to root: Operation not permitted" (monad02,
+/// 2026-12-08). An empty `--group=` names no group, and dnsmasq then skips
+/// the group change.
 pub fn dnsmasq_args(iface: &str, range: &str, leases: &str, pid: &str) -> Vec<String> {
     [
         "--keep-in-foreground",
@@ -104,7 +112,7 @@ pub fn dnsmasq_args(iface: &str, range: &str, leases: &str, pid: &str) -> Vec<St
         "--dhcp-option=3",
         "--dhcp-option=6",
         "--user=root",
-        "--group=root",
+        "--group=",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1288,6 +1296,20 @@ mod tests {
             assert!(a.iter().any(|x| x == want), "missing {want}: {a:?}");
         }
         assert!(!a.iter().any(|x| x == "--log-dhcp"));
+    }
+
+    /// The unit has no CAP_SETGID, so dnsmasq must not be asked to change
+    /// its group: `--group=` (empty) and never a named group. A named group
+    /// made it exit 5 at start on monad02 (2026-12-08).
+    #[test]
+    fn dnsmasq_changes_no_group_or_user() {
+        let a = dnsmasq_args("ap0", "10.149.0.100,10.149.0.200", "/l", "/p");
+        assert!(a.iter().any(|x| x == "--group="), "{a:?}");
+        assert!(a.iter().any(|x| x == "--user=root"), "{a:?}");
+        let named_group = a
+            .iter()
+            .any(|x| x.starts_with("--group=") && x != "--group=");
+        assert!(!named_group, "{a:?}");
     }
 
     /// The link subnet may not shadow the management link's route.

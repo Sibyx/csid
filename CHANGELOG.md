@@ -16,6 +16,22 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
+A patch release: the access point's DHCP server starts. No field, file or schema identifier
+changes.
+
+### Fixed
+
+- An access point with `[ap].dhcp_range` did not start its DHCP server.
+  dnsmasq got `--group=root`, so it called `setgroups`/`setgid`, which need
+  `CAP_SETGID`. `csid@.service` does not grant that capability, so dnsmasq
+  exited with status 5: "failed to change group-id to root: Operation not
+  permitted" (monad02, 2026-12-08). csid now passes `--group=` (empty), so
+  dnsmasq changes no group. It still runs as root (`--user=root`), and the
+  unit's capability set is unchanged. The failure and the fix were reproduced
+  with dnsmasq 2.91 on Ubuntu 24.04 in a container without `CAP_SETGID`.
+
 ## [0.9.0] - 2026-12-08
 
 A minor release: node state on live records, a live summary of the BLE scan
