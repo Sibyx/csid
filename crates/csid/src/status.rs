@@ -240,9 +240,156 @@ impl Drop for StatusWriter {
     }
 }
 
+/// File name inside the node_exporter textfile directory.
+pub const SESSION_INFO_FILE: &str = "csid_session.prom";
+
+/// Escape a Prometheus label value: backslash, double quote and newline.
+fn prom_label(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// The running session's identity as node_exporter textfile input.
+///
+/// Every other csid metric (`csid_frame_rssi_db`, `csid_airtime_*`,
+/// `csid_burst_*`, `csid_env_*`) carries only `host`, so on its own it cannot
+/// say which run, session, profile or tuning produced it. This one series
+/// can, and a dashboard joins it on `host` with `group_left`. One series per
+/// SESSION rather than these labels on every series: a new session then starts
+/// one new series, not every series csid writes.
+///
+/// `csid_session_start_time_seconds` is unlabelled so a reader can compute the
+/// session's age without parsing the id.
+pub fn render_session_info(snap: &Snapshot, mode: &str, version: &str) -> String {
+    let mut s = String::new();
+    s.push_str("# HELP csid_session_info The running capture session on this node (1); absent when no session runs.\n");
+    s.push_str("# TYPE csid_session_info gauge\n");
+    s.push_str(&format!(
+        "csid_session_info{{session_id=\"{}\",run_id=\"{}\",run_id_generated=\"{}\",profile=\"{}\",mode=\"{}\",band=\"{}\",channel=\"{}\",width=\"{}\",control_freq_mhz=\"{}\",interval_us=\"{}\",version=\"{}\"}} 1\n",
+        prom_label(&snap.session_id),
+        prom_label(&snap.run_id),
+        snap.run_id_generated,
+        prom_label(&snap.experiment),
+        prom_label(mode),
+        prom_label(&snap.band),
+        snap.channel,
+        prom_label(&snap.width),
+        snap.control_freq_mhz,
+        snap.interval_us,
+        prom_label(version),
+    ));
+    s.push_str(
+        "# HELP csid_session_start_time_seconds When the running session opened, Unix seconds.\n",
+    );
+    s.push_str("# TYPE csid_session_start_time_seconds gauge\n");
+    s.push_str(&format!(
+        "csid_session_start_time_seconds {}\n",
+        snap.started_unix_ns / 1_000_000_000
+    ));
+    s
+}
+
+/// Owns `csid_session.prom` for the length of one session.
+///
+/// Written once when the session opens, unlinked when the session ends. Like
+/// [`StatusWriter`] it fails soft and unlinks in `Drop`, so every early return
+/// of `run_session` removes it. A killed process leaves the file behind;
+/// node_exporter's `node_textfile_mtime_seconds` dates it, and the next
+/// session overwrites it.
+pub struct SessionInfoFile {
+    path: PathBuf,
+}
+
+impl SessionInfoFile {
+    pub fn new(dir: impl AsRef<Path>) -> Self {
+        SessionInfoFile {
+            path: dir.as_ref().join(SESSION_INFO_FILE),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Write the series. Never fails the caller; a failure is logged once,
+    /// because this is called once.
+    pub fn publish(&self, snap: &Snapshot, mode: &str, version: &str) {
+        let body = render_session_info(snap, mode, version);
+        let tmp = self.path.with_extension("prom.tmp");
+        let res =
+            std::fs::write(&tmp, body.as_bytes()).and_then(|_| std::fs::rename(&tmp, &self.path));
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "cannot write the session info textfile; the capture is unaffected"
+            );
+        }
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("prom.tmp"));
+    }
+}
+
+impl Drop for SessionInfoFile {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one series every host-only csid metric joins against. It must name
+    /// the run, the session, the profile, the tuning and the build.
+    #[test]
+    fn session_info_names_run_session_profile_tuning_and_version() {
+        let body = render_session_info(&snap(), "monitor", "0.5.0");
+        assert!(body.contains(
+            "csid_session_info{session_id=\"monad06_x_20260817-103351\",run_id=\"explore-ble-coex-01\",\
+             run_id_generated=\"false\",profile=\"x\",mode=\"monitor\",band=\"2.4\",channel=\"6\",\
+             width=\"HT20\",control_freq_mhz=\"2437\",interval_us=\"10000\",version=\"0.5.0\"} 1\n"
+        ));
+        assert!(body.contains("csid_session_start_time_seconds 1755000000\n"));
+    }
+
+    #[test]
+    fn session_info_escapes_label_values() {
+        let mut s = snap();
+        s.run_id = "a\"b\\c\nd".into();
+        let body = render_session_info(&s, "ap", "0.5.0");
+        assert!(body.contains("run_id=\"a\\\"b\\\\c\\nd\""));
+    }
+
+    /// The series must disappear with the session, or a dashboard joins the
+    /// next hour's RSSI to a run that has ended.
+    #[test]
+    fn session_info_file_is_written_and_unlinked_on_drop() {
+        let dir = std::env::temp_dir().join(format!("csid-session-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path;
+        {
+            let f = SessionInfoFile::new(&dir);
+            path = f.path().to_path_buf();
+            f.publish(&snap(), "inject", "0.5.0");
+            let body = std::fs::read_to_string(&path).unwrap();
+            assert!(body.contains("mode=\"inject\""));
+            assert!(!path.with_extension("prom.tmp").exists());
+        }
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_info_in_an_unwritable_directory_does_not_panic() {
+        let f = SessionInfoFile::new("/proc/csid-session-info-should-not-exist");
+        f.publish(&snap(), "monitor", "0.5.0");
+    }
 
     fn snap() -> Snapshot {
         Snapshot {

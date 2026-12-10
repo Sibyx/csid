@@ -69,6 +69,14 @@ pub struct NodeConfig {
     #[serde(default = "default_status_path")]
     pub status_path: PathBuf,
 
+    /// node_exporter textfile-collector directory for `csid_session.prom`, the
+    /// running session's identity as one info series (see
+    /// [`crate::status::SessionInfoFile`]). Every other csid metric carries only
+    /// `host`; this is the series they join against for run, session, profile,
+    /// tuning and version. An empty path disables it.
+    #[serde(default = "default_session_textfile_dir")]
+    pub session_textfile_dir: PathBuf,
+
     /// Refuse to OPEN a persisting session with less than this much free space
     /// on the spool filesystem, in gigabytes. `0` disables the check.
     ///
@@ -101,12 +109,18 @@ fn default_status_path() -> PathBuf {
     PathBuf::from("/run/csid/status.json")
 }
 
+fn default_session_textfile_dir() -> PathBuf {
+    // The same directory as `csid_burst.prom` and `csid_airtime.prom`.
+    PathBuf::from("/var/lib/node_exporter/textfile_collector")
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
         NodeConfig {
             spool: PathBuf::from("/var/lib/csid"),
             hostname: None,
             status_path: default_status_path(),
+            session_textfile_dir: default_session_textfile_dir(),
             min_free_gb: default_min_free_gb(),
         }
     }

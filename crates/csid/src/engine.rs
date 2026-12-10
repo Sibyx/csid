@@ -288,6 +288,16 @@ pub fn run_session(
     if let Some(w) = &status_writer {
         w.publish(&status_snap);
     }
+    // The session's identity for every host-only csid metric to join against
+    // (`csid_session_info`). Held to the end of this function; `Drop` unlinks
+    // it on every way out, as for the status file. Rewritten on every
+    // `capturing` heartbeat, so `node_textfile_mtime_seconds` older than a few
+    // heartbeats means a killed process left it behind.
+    let session_info = (!global.node.session_textfile_dir.as_os_str().is_empty()).then(|| {
+        let f = crate::status::SessionInfoFile::new(&global.node.session_textfile_dir);
+        f.publish(&status_snap, &cfg.capture.mode, env!("CARGO_PKG_VERSION"));
+        f
+    });
 
     // -- injector (capture.mode = "inject") --------------------------------
     // Spawned before the RX loop so a failed socket open fails the session at
@@ -880,6 +890,9 @@ pub fn run_session(
                 "capturing"
             );
             crate::notify::status(&capture_status(&session_id, records, rate_hz, ble_now));
+            if let Some(f) = &session_info {
+                f.publish(&status_snap, &cfg.capture.mode, env!("CARGO_PKG_VERSION"));
+            }
             last_records = records;
             last_log = Instant::now();
         }
