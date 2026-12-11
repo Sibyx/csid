@@ -16,6 +16,35 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
+A minor release: a rate log for every associated session and an optional fixed
+link rate. One new file (`link-rates.jsonl`), two new sidecar fields with serde
+defaults (`summary.link_rates`, `link.fixed_rate_set`) and one new profile key
+(`[link].fixed_rate`). No existing field changes its meaning.
+
+### Added
+
+- `link-rates.jsonl` and `summary.link_rates`. Every `sta` and `ap` session
+  polls the station table of its link interface every 10 s and writes one line
+  per peer: signal, `tx bitrate`, `rx bitrate`, retry counters and the driver's
+  `rs_data`. The journal gets `link rate changed` when a peer's wording
+  changes. Reason: in the star cell of 2026-12-10 three stations on one profile
+  sounded the access point at 80, 40/20 and 20 MHz, and nothing recorded the
+  rate while the session ran (`summary.link_stations` is one reading at close,
+  on the access point, and that root never closed).
+- `[link].fixed_rate`: a `rate_n_flags` word written to the driver's per-peer
+  `fixed_rate` debugfs file, once per association, and released at close. Off
+  by default. A refused write is counted, never fatal.
+
+### Not measured
+
+- The fixed rate on hardware under this build. The firmware accepted two-stream
+  words on 2026-12-02 and delivery fell to 2-4 Hz at -80 dBm
+  (`docs/configuration.md`). The one-stream word `0x15400` has not run.
+- The path of the debugfs files on a multi-link station (`link-<n>`). Both
+  places are searched; only the plain station directory was seen on 2026-12-02.
+
 ## [0.9.1] - 2026-12-09
 
 A patch release: the access point's DHCP server starts. No field, file or schema identifier

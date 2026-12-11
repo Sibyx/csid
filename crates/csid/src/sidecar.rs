@@ -353,6 +353,10 @@ pub struct SummaryMeta {
     /// seen times. Unlike `link_stations`, a client that left early is listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_clients: Option<Vec<crate::link::LinkClient>>,
+    /// Associated capture (0.10.0): the account of `link-rates.jsonl`, a poll
+    /// of each peer's rate every 10 s, and of the `[link].fixed_rate` writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_rates: Option<crate::linkrate::LinkRateSummary>,
     /// Access point with `[ap].dhcp_range` (0.7.0): the leases dnsmasq held at
     /// close. A lease that expired earlier is not listed. No hostname is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +464,10 @@ pub struct LinkMeta {
     /// The transmit power the interface reported after setup, in dBm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_power_dbm: Option<f64>,
+    /// `[link].fixed_rate` as asked, in hex (0.10.0). What the link used is in
+    /// `summary.link_rates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_rate_set: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

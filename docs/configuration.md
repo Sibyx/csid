@@ -495,6 +495,17 @@ on 5 GHz; 160 MHz is refused). An 80 MHz HE access point on ch149 centres on
 | `traffic_hz` | int | UDP datagrams per second to `peer`:9, 0..=2000. Absolute-deadline pacing, missed slots skipped. The socket is bound to `address`, so the stream cannot leave through the management radio. Totals in `summary.link_traffic`. |
 | `payload_bytes` | int | Default 200, 16..=1400. |
 | `tx_power_dbm` | int | Fixed transmit power, 0..=30. The AX210 firmware lists 22 dBm for every 5 GHz channel; the kernel database allows 13 dBm in SK on 5725-5875 MHz. Set it on both ends. Read back into `link.tx_power_dbm`. |
+| `fixed_rate` | int | 0.10.0. Fixed transmit rate towards every peer, as a `rate_n_flags` version 2 word (TOML accepts hex: `0x15400` = HE, 80 MHz, MCS 0, one stream, antenna A, LDPC). Written to the driver's per-peer `fixed_rate` file once per association and released (`0`) at close. A refused write is counted in `summary.link_rates`, never fatal. Each end fixes only the frames it sends, so set it on both ends. Absent = the firmware's rate scaling. Asked value in `link.fixed_rate_set`. |
+
+**The rate log (0.10.0).** Every associated session writes `link-rates.jsonl` in
+the session directory: every 10 s, one line per peer with the signal, the
+`tx bitrate` and `rx bitrate` of `iw station dump`, the retry counters and the
+driver's `rs_data` (`rs_fixed_rate`, `rs_last_tx`). A station logs its access
+point; an access point logs every station. `summary.link_rates` counts the lines
+and the polls per rate wording for each peer, and the journal gets a
+`link rate changed` line when a peer's wording changes. This is the record of
+which width a link sounded at, which the capture's tone counts show only
+afterwards.
 
 **What the paced stream gives.** An idle link carries beacons and little else.
 With a stream on both ends (monad02 access point, monad03 station, ch149 80 MHz
@@ -510,6 +521,11 @@ a `rate_n_flags` version 2 word). Pinning HE 80 MHz two streams on both ends, at
 (`0x1D413`) and then MCS 0 (`0x1D410`), cut delivery from about 102 Hz to 2–4 Hz on both
 ends at −80 dBm, and the traffic thread skipped about 2,700 slots. csid 0.5.0 therefore
 leaves the rate to rate control and does not expose the knob.
+
+From 0.10.0 the knob is `[link].fixed_rate`, off by default. The two-stream result
+above stands. The one-stream word (`0x15400`) is not measured yet, and neither is a
+link stronger than −80 dBm. Read `summary.link_rates` and the record rate of a short
+session before a long arm uses it.
 
 The transmit power and the power-save state set for a session are put back at close
 (`txpower auto`, and the power-save state found before the session).

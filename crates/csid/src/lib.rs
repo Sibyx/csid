@@ -60,6 +60,7 @@ pub mod fleet;
 pub mod hci;
 pub mod inject;
 pub mod link;
+pub mod linkrate;
 pub mod marker;
 pub mod nodestate;
 pub mod notify;

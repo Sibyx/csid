@@ -830,6 +830,24 @@ pub struct LinkConfig {
     /// legal one.
     #[serde(default)]
     pub tx_power_dbm: Option<u32>,
+    /// Fixed transmit rate towards every peer of the link, as the driver's
+    /// `rate_n_flags` word (0.10.0). `None` leaves the firmware's rate scaling.
+    ///
+    /// Without it the firmware picks each frame's PHY and width, and a weak
+    /// link sounds at 40 MHz, 20 MHz or a legacy rate. The word goes to the
+    /// driver's per-peer `fixed_rate` debugfs file, once per association; a
+    /// refused write is counted in `summary.link_rates`, never fatal. Set it
+    /// on both ends: each end fixes only the frames it sends.
+    ///
+    /// `0x15400` is HE, 80 MHz, MCS 0, one stream, antenna A, LDPC, by the
+    /// version 2 layout of the driver's `fw/api/rs.h`. It is the one-stream
+    /// form of `0x1D410`, the two-stream word the firmware accepted on
+    /// 2026-12-02 and which cut delivery to 2-4 Hz at -80 dBm. A fixed rate
+    /// removes the fallback to a narrower frame, so a link too weak for it
+    /// loses frames. `summary.link_rates` and `link-rates.jsonl` show the rate
+    /// the link really used.
+    #[serde(default)]
+    pub fixed_rate: Option<u32>,
 }
 
 fn default_link_payload() -> usize {
@@ -844,6 +862,7 @@ impl Default for LinkConfig {
             traffic_hz: 0,
             payload_bytes: default_link_payload(),
             tx_power_dbm: None,
+            fixed_rate: None,
         }
     }
 }
@@ -938,6 +957,9 @@ impl LinkConfig {
             if p > 30 {
                 anyhow::bail!("link.tx_power_dbm must be 0..=30 (got {p})");
             }
+        }
+        if self.fixed_rate == Some(0) {
+            anyhow::bail!("link.fixed_rate 0 means no fixed rate: leave the key out");
         }
         if self.traffic_hz > 0 {
             if self.traffic_hz > 2000 {
@@ -2749,6 +2771,19 @@ tx_power_dbm = 13
         assert!(cfg.validate().is_err(), "an address without a prefix");
         let mut cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
         cfg.link.tx_power_dbm = Some(31);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn a_fixed_link_rate_is_a_hex_word_and_zero_is_refused() {
+        let text = format!("{AP80}fixed_rate = 0x15400\n");
+        let cfg: ExperimentConfig = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.link.fixed_rate, Some(0x15400));
+        let cfg: ExperimentConfig = toml::from_str(AP80).unwrap();
+        assert_eq!(cfg.link.fixed_rate, None, "absent = rate scaling");
+        let text = format!("{AP80}fixed_rate = 0\n");
+        let cfg: ExperimentConfig = toml::from_str(&text).unwrap();
         assert!(cfg.validate().is_err());
     }
 

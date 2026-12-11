@@ -238,6 +238,21 @@ pub fn run_session(
         sidecar.write()?;
     }
 
+    // The rate log of the link, and the fixed rate when the profile sets one.
+    // Before sensing, so the first poll fixes the rate as the soundings start.
+    // Never fails a session: a log that cannot open is a warning.
+    let rate_log = if cfg.is_associated() {
+        match crate::linkrate::start(cfg.link_interface(), &dir, cfg.link.fixed_rate) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "link rate log not started");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // 802.11bf-shaped sensing over the link. Started after the address is on
     // the link interface (the socket binds to it) and stopped before the link
     // guard drops, so the termination and the neighbour-table read still have
@@ -959,6 +974,9 @@ pub fn run_session(
         .as_ref()
         .map(crate::sensing::SensingRun::labeler);
     let sensing_outcome = sensing_run.map(crate::sensing::SensingRun::stop);
+    // After the soundings stop and while the link is up: the fixed rate is
+    // given back to the firmware through the peers' debugfs files.
+    let link_rates = rate_log.map(crate::linkrate::RateLog::finish);
     drop(link_guard);
 
     // The time-transfer log has to be closed BEFORE the raw walk, because the
@@ -1033,6 +1051,7 @@ pub fn run_session(
     }
     summary.link_stations = link_stations;
     summary.link_clients = link_clients;
+    summary.link_rates = link_rates;
     summary.dhcp_leases = dhcp_leases;
 
     // Sensing labels. A segmented session labelled each segment as it sealed
@@ -1157,6 +1176,7 @@ fn link_meta(cfg: &ExperimentConfig) -> crate::sidecar::LinkMeta {
         power_save: (!ap && managed).then_some(cfg.sta.power_save),
         tx_power_dbm_set: cfg.link.tx_power_dbm,
         tx_power_dbm: crate::link::read_tx_power_dbm(iface),
+        fixed_rate_set: cfg.link.fixed_rate.map(|r| format!("0x{r:X}")),
         address: some(&cfg.link.address),
         peer: some(&cfg.link.peer),
         traffic_hz: cfg.link.traffic_hz,
@@ -1558,6 +1578,7 @@ fn base_summary(counters: &Counters) -> SummaryMeta {
         link_traffic: None,
         link_stations: None,
         link_clients: None,
+        link_rates: None,
         dhcp_leases: None,
         sensing: None,
         ble: None,
