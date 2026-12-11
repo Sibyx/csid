@@ -838,6 +838,88 @@ fn spawn_logged(program: &str, args: &[&str], log: &PathBuf) -> Result<Child> {
         .with_context(|| format!("spawning `{program} {}`", args.join(" ")))
 }
 
+/// What one cached scan says about a network: the BSS entries on `freq_mhz`,
+/// and the first entry that carries `ssid` (its signal in dBm and frequency).
+#[derive(Debug, Default, PartialEq)]
+pub struct ScanSighting {
+    /// How many BSS entries the cache holds on `freq_mhz`. Zero with a
+    /// non-empty cache means the radio did not hear that channel at all.
+    pub bss_on_freq: u32,
+    /// The wanted network was in the cache.
+    pub seen: bool,
+    pub signal_dbm: Option<f64>,
+    pub freq_mhz: Option<u32>,
+}
+
+/// Read `iw dev <iface> scan dump` for `ssid` and `freq_mhz`.
+pub fn scan_sighting(dump: &str, ssid: &str, freq_mhz: u32) -> ScanSighting {
+    let mut out = ScanSighting::default();
+    // One block per `BSS <mac>` line; fields are indented under it.
+    let mut blocks: Vec<(Option<u32>, Option<f64>, Option<String>)> = Vec::new();
+    for line in dump.lines() {
+        let t = line.trim();
+        if line.starts_with("BSS ") {
+            blocks.push((None, None, None));
+            continue;
+        }
+        let Some(b) = blocks.last_mut() else { continue };
+        if let Some(v) = t.strip_prefix("freq:") {
+            b.0 = v.trim().split('.').next().and_then(|f| f.parse().ok());
+        } else if let Some(v) = t.strip_prefix("signal:") {
+            b.1 = v.split_whitespace().next().and_then(|s| s.parse().ok());
+        } else if let Some(v) = t.strip_prefix("SSID:") {
+            if b.2.is_none() {
+                b.2 = Some(v.trim().to_string());
+            }
+        }
+    }
+    for (freq, signal, name) in blocks {
+        if freq == Some(freq_mhz) {
+            out.bss_on_freq += 1;
+        }
+        if !out.seen && name.as_deref() == Some(ssid) {
+            out.seen = true;
+            out.signal_dbm = signal;
+            out.freq_mhz = freq;
+        }
+    }
+    out
+}
+
+/// Log why a station did not associate, as one structured journald event.
+///
+/// The supplicant's log lives in the guard's work directory, which the guard
+/// deletes when it drops, so without this event the only trace of a failed
+/// association is the eight-line tail in the error. On 2026-12-11 that tail was
+/// one line ("Successfully initialized wpa_supplicant") and nothing said whether
+/// the station had heard the access point. The fields reach Loki as structured
+/// metadata through the node's Alloy journal job.
+fn log_association_failure(iface: &str, ssid: &str, freq_mhz: u32, log: &PathBuf, why: &str) {
+    let supplicant = fs::read_to_string(log).unwrap_or_default();
+    let supplicant: String = supplicant.lines().collect::<Vec<_>>().join(" | ").chars().take(8000).collect();
+    let dump = util::run_opt("iw", &["dev", iface, "scan", "dump"]).unwrap_or_default();
+    let sighting = scan_sighting(&dump, ssid, freq_mhz);
+    let initiates = radio::phy_index(iface)
+        .ok()
+        .and_then(|wiphy| channel_initiates(&read_channels(wiphy), freq_mhz));
+    let link_now = util::run_opt("iw", &["dev", iface, "link"]).unwrap_or_default();
+    tracing::error!(
+        iface,
+        ssid,
+        freq_mhz,
+        why,
+        bss_seen = sighting.seen,
+        bss_signal_dbm = ?sighting.signal_dbm,
+        bss_freq_mhz = ?sighting.freq_mhz,
+        bss_on_freq = sighting.bss_on_freq,
+        channel_initiates = ?initiates,
+        regdomain = ?radio::regdomain(),
+        link_now = %link_now.lines().next().unwrap_or("").trim(),
+        supplicant_log = %supplicant,
+        "station association failed"
+    );
+}
+
 fn log_tail(log: &PathBuf) -> String {
     let text = fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
@@ -1196,6 +1278,7 @@ pub fn bring_up_sta(cfg: &ExperimentConfig) -> Result<LinkGuard> {
     loop {
         if let Some((_, child)) = guard.children.last_mut() {
             if let Ok(Some(status)) = child.try_wait() {
+                log_association_failure(iface, &cfg.sta.ssid, freq, &log_path, "supplicant exited");
                 anyhow::bail!(
                     "wpa_supplicant exited ({status}) before the association: {}",
                     log_tail(&log_path)
@@ -1209,6 +1292,7 @@ pub fn bring_up_sta(cfg: &ExperimentConfig) -> Result<LinkGuard> {
             break;
         }
         if Instant::now() >= deadline {
+            log_association_failure(iface, &cfg.sta.ssid, freq, &log_path, "timeout");
             anyhow::bail!(
                 "{iface} did not associate to {:?} on {freq} MHz within 45 s: {}",
                 cfg.sta.ssid,
@@ -1255,6 +1339,40 @@ mod tests {
 \t  Maximum TX power: 22.0 dBm\n\
 \t  Channel widths: 20MHz HT40- VHT80\n\
 \t* 5885 MHz [177] (disabled)\n";
+
+    /// The shape of `iw dev <iface> scan dump`. Synthetic values, real layout:
+    /// one block per BSS, fields indented, `freq` with a `.0` on newer iw.
+    const SCAN_DUMP: &str = "BSS 24:eb:16:e3:68:3c(on wlp1s0)\n\
+\tlast seen: 120.5s [boottime]\n\
+\tfreq: 5745.0\n\
+\tsignal: -71.00 dBm\n\
+\tSSID: monad-link\n\
+BSS 00:11:22:33:44:55(on wlp1s0)\n\
+\tfreq: 5745\n\
+\tsignal: -83.00 dBm\n\
+\tSSID: eduroam\n\
+BSS 00:11:22:33:44:66(on wlp1s0)\n\
+\tfreq: 5180\n\
+\tsignal: -60.00 dBm\n\
+\tSSID: monad-link\n";
+
+    #[test]
+    fn a_scan_dump_names_the_first_sighting_and_counts_the_channel() {
+        let s = scan_sighting(SCAN_DUMP, "monad-link", 5745);
+        assert!(s.seen);
+        assert_eq!(s.signal_dbm, Some(-71.0));
+        assert_eq!(s.freq_mhz, Some(5745));
+        assert_eq!(s.bss_on_freq, 2);
+    }
+
+    #[test]
+    fn a_scan_dump_without_the_network_says_so() {
+        let s = scan_sighting(SCAN_DUMP, "absent", 5745);
+        assert!(!s.seen);
+        assert_eq!(s.signal_dbm, None);
+        assert_eq!(s.bss_on_freq, 2);
+        assert_eq!(scan_sighting("", "monad-link", 5745), ScanSighting::default());
+    }
 
     /// The listing is the one monad02 printed on 2026-12-02 after the scan
     /// set country SK: channel 36 stayed NO-IR, channel 149 opened.

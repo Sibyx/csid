@@ -16,6 +16,17 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+### Added
+
+- A station that does not associate now logs one structured `station
+  association failed` event before it exits: the whole `wpa_supplicant` log,
+  whether the last cached scan held the SSID (signal and frequency), how many
+  BSS the cache held on the channel, whether the channel may initiate
+  radiation, the regulatory domain and `iw dev <iface> link`. Before, the work
+  directory holding the supplicant log was deleted on exit and the error kept
+  only its last eight lines; on 2026-12-11 that was one line, and nothing said
+  whether monad07 had heard the access point.
+
 ## [0.10.0] - 2026-12-11
 
 A minor release: a rate log for every associated session and an optional fixed
