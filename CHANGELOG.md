@@ -26,6 +26,17 @@ CSIQ type codes. No existing field changes its meaning.
 
 ### Added
 
+- **csiscope: the BLE scan's live summary on the stream heartbeat**
+  (`--uplink-ble`, off by default). With the flag, `stat.<node>` carries each
+  new `/run/csid/ble.json` document (`csid-ble-live/1`) under the key `ble`:
+  the count of address labels, the RSSI median, the advertisement rate and
+  the histogram, once per document (one every 10 s) and never a stale one
+  (older than 35 s). The document holds no address and no pseudonym, so
+  nothing new leaves the node that a listener could tie to a device. It rides
+  on the heartbeat, so it needs no lease, no new subject and no change to the
+  server's permissions; a reader that does not know the key ignores it (the
+  lab's controller reads the heartbeat with `dict.get`). It adds a few hundred bytes
+  to one heartbeat in two. Unit-tested on a Mac; not run on a node.
 - A station that does not associate now logs one structured `station
   association failed` event before it exits: the whole `wpa_supplicant` log,
   whether the last cached scan held the SSID (signal and frequency), how many
