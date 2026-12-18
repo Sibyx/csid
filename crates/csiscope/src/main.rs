@@ -147,6 +147,12 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     uplink_stat_secs: u64,
 
+    /// Carry the BLE scan's live summary (`--ble-live`) on the heartbeat, once
+    /// per new document: a count, an RSSI median, a rate and a histogram, no
+    /// address and no pseudonym. Off when absent.
+    #[arg(long)]
+    uplink_ble: bool,
+
     /// Increase log verbosity (repeatable).
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -214,6 +220,7 @@ fn run(cli: Cli) -> Result<()> {
             clear_macs,
             queue: cli.uplink_queue,
             stat_every: std::time::Duration::from_secs(cli.uplink_stat_secs.max(1)),
+            ble_live: cli.uplink_ble.then(|| cli.ble_live.clone()),
         })?;
     }
 
