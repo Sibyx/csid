@@ -41,8 +41,8 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install (parser plus the optional extras it is tested against)
@@ -67,8 +67,8 @@ jobs:
       matrix:
         os: [ubuntu-26.04, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
@@ -96,8 +96,8 @@ jobs:
       matrix:
         os: [ubuntu-26.04, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
@@ -112,7 +112,7 @@ jobs:
           # turns a Rust panic into a dead interpreter instead of an exception.
           args: --profile release-py --manifest-path crates/csiq-py/Cargo.toml --out dist
           manylinux: auto
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
           path: dist/*.whl
@@ -122,8 +122,8 @@ jobs:
     needs: pure
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Build both source distributions
@@ -131,7 +131,7 @@ jobs:
           python -m pip install --upgrade pip build maturin
           python -m build --sdist --outdir dist python
           maturin sdist --manifest-path crates/csiq-py/Cargo.toml --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdists
           path: dist/*.tar.gz
@@ -147,7 +147,7 @@ jobs:
     permissions:
       id-token: write   # trusted publishing; no API token is stored anywhere
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
