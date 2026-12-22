@@ -1197,6 +1197,16 @@ pub struct CaptureConfig {
     #[serde(default = "default_persist")]
     pub persist: bool,
 
+    /// Memory the queue to the disk writer may hold, in MiB.
+    ///
+    /// The queue fills only while the card does not accept writes. On 2026-12-22
+    /// the kernel reported tasks blocked for at least 15 s on the fleet's cards.
+    /// The default of 256 MiB holds about a minute of the heaviest profile this
+    /// file documents (~14 GB/h) and is an eighth of a 2 GB node. When it is
+    /// full, new records are dropped and counted in `summary.loss`.
+    #[serde(default = "default_max_queue_mb")]
+    pub max_queue_mb: u32,
+
     /// True when `duration` came from `csid run --duration` / `CSID_DURATION`
     /// rather than from the profile. Never read from or written to a profile:
     /// only the launcher knows it, and the sidecar records it as
@@ -1207,6 +1217,10 @@ pub struct CaptureConfig {
 
 fn default_persist() -> bool {
     true
+}
+
+fn default_max_queue_mb() -> u32 {
+    256
 }
 
 fn default_mode() -> String {
@@ -1220,6 +1234,7 @@ impl Default for CaptureConfig {
             duration: None,
             segment_duration: None,
             persist: default_persist(),
+            max_queue_mb: default_max_queue_mb(),
             duration_overridden: false,
         }
     }
@@ -1303,6 +1318,24 @@ pub struct InjectConfig {
     /// configuration is not measurement data.
     #[serde(default)]
     pub allow_untransmittable_rate: bool,
+    /// Write the frame's sequence number into the low three bytes of its source
+    /// address, for a retention test. Off by default.
+    ///
+    /// The CSI record carries the source address of a frame and nothing else that
+    /// identifies it. So this is the one way to say WHICH transmitted frame a
+    /// record came from without pairing by time, and to count the frames that
+    /// never became a record (`csid retention`). The firmware replaces the
+    /// address of some ambient frames by a fill; it has kept the injector's
+    /// locally administered address. The method is from VesperCSI
+    /// (arXiv 2610.22581).
+    ///
+    /// **Every frame then appears to come from a new transmitter.** Anything
+    /// that groups by source address sees thousands of them: the driver's
+    /// address filter, the frame census, the burst metrics, csiscope and time
+    /// transfer. Use it only in a dedicated test, never on an illuminator whose
+    /// data anybody will analyse. `addr3` keeps the fixed address.
+    #[serde(default)]
+    pub seq_in_mac: bool,
 }
 
 fn default_inject_rate() -> u32 {
@@ -1331,6 +1364,7 @@ impl Default for InjectConfig {
             bitrate_mbps: default_inject_bitrate(),
             monitor_tx_rate: 0,
             allow_untransmittable_rate: false,
+            seq_in_mac: false,
         }
     }
 }
@@ -2039,6 +2073,9 @@ impl ExperimentConfig {
                  csiscope receives them) or set capture.persist = true."
             );
         }
+        if self.capture.max_queue_mb == 0 {
+            anyhow::bail!("capture.max_queue_mb must be > 0");
+        }
         // Rotation is a property of the file being written, so it means nothing
         // without one. Silently ignoring it would leave a profile that reads as
         // if it were bounding disk while it wrote nothing at all.
@@ -2091,6 +2128,17 @@ impl ExperimentConfig {
                 }
                 if !is_mac(&inj.src_mac) {
                     anyhow::bail!("inject.src_mac {:?} is not a MAC address", inj.src_mac);
+                }
+                // A locally administered unicast prefix: a real vendor's
+                // address space must not be sprayed with counted-up addresses,
+                // and the default sentinel is a GROUP address, which is not a
+                // legal source at all.
+                if inj.seq_in_mac && crate::inject::parse_mac(&inj.src_mac)[0] & 0x03 != 0x02 {
+                    anyhow::bail!(
+                        "inject.seq_in_mac needs a locally administered unicast inject.src_mac, \
+                         such as \"02:4d:4e:00:00:00\" (got {:?})",
+                        inj.src_mac
+                    );
                 }
                 if !is_mac(&inj.dst_mac) {
                     anyhow::bail!("inject.dst_mac {:?} is not a MAC address", inj.dst_mac);
@@ -2428,6 +2476,19 @@ monad04 = "monad.local"
     /// Persisting must stay the default. A profile that says nothing about
     /// storage keeps its data — the opposite default would turn every existing
     /// experiment profile into a stream-only session on upgrade.
+    /// The default sentinel is a group address, so the test mode must ask for
+    /// another one rather than count upwards from it.
+    #[test]
+    fn a_numbered_source_address_must_be_local_and_unicast() {
+        let mut cfg: ExperimentConfig = toml::from_str(SAMPLE).unwrap();
+        cfg.capture.mode = "inject".to_string();
+        cfg.inject.seq_in_mac = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("locally administered"), "{err}");
+        cfg.inject.src_mac = "02:4d:4e:00:00:00".to_string();
+        cfg.validate().unwrap();
+    }
+
     #[test]
     fn persist_defaults_to_true() {
         let cfg: ExperimentConfig = toml::from_str(SAMPLE).unwrap();

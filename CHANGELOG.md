@@ -26,6 +26,29 @@ own changelog in `python/README.md`.
   directory holding the supplicant log was deleted on exit and the error kept
   only its last eight lines; on 2026-12-11 that was one line, and nothing said
   whether monad07 had heard the access point.
+- `summary.loss` in the sidecar and `loss` in `/run/csid/status.json`: records
+  lost between the driver and the disk, with the granted socket buffer, the
+  overflow episodes, the messages the kernel dropped, and the peak and bound of
+  the durable queue. A heartbeat that finds new losses logs a warning. A segment's
+  own sidecar leaves the block out, because the counters belong to the session.
+- `capture.max_queue_mb` (default 256): the memory bound of the durable queue.
+- `inject.seq_in_mac` (default off) and `csid retention`: number the frames in
+  their source address and count which of them became a CSI record. Tested on
+  synthetic captures only, not yet on a radio.
+- `csid import` and `csiq::foreign`: read a VesperCSI or FeitCSI record file into
+  the common CSI record. `docs/record-profile.md` defines that record across
+  tools. Tested on synthetic files in the documented layout, not yet on a file
+  that either tool wrote.
+
+### Fixed
+
+- The CSI socket's receive buffer is requested with `SO_RCVBUFFORCE` and read
+  back. The plain `SO_RCVBUF` was capped at `net.core.rmem_max`, so the kernel cut
+  the 8 MiB request to 212,992 on a fleet node. A capped buffer now logs a warning.
+- A full CSI socket (`ENOBUFS`) no longer ends the session. It is counted and the
+  capture continues.
+- The durable queue is bounded in bytes. A card that stopped accepting writes
+  could fill the node's memory; now new records are dropped and counted.
 
 ## [0.10.0] - 2026-12-11
 

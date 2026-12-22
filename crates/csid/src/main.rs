@@ -48,6 +48,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Count which numbered frames became CSI records (`inject.seq_in_mac`).
+    Retention {
+        /// `capture.raw` or a `.csiq` export; several segments in capture order.
+        #[arg(required = true)]
+        captures: Vec<PathBuf>,
+        /// First three bytes of the transmitter's `inject.src_mac`.
+        #[arg(long, default_value = "02:4d:4e")]
+        prefix: String,
+        /// Frames the transmitter sent (`summary.inject.sent`). Without it, loss
+        /// before the first and after the last received frame is not visible.
+        #[arg(long)]
+        sent: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read nonempty CSI window coverage from one exact run/profile session.
     SessionQuality {
         #[arg(long)]
@@ -192,6 +207,19 @@ enum Command {
         /// Output path (defaults to <session>/capture.csiq).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Convert a VesperCSI or FeitCSI record file to a `.csiq`.
+    Import {
+        input: PathBuf,
+        /// `vespercsi` or `feitcsi`.
+        #[arg(long, value_parser = parse_tool)]
+        tool: csiq::foreign::Tool,
+        /// Width of the monitor interface, as `iw` spells it. The file does not
+        /// carry it.
+        #[arg(long, value_parser = parse_width)]
+        width: csiq::Width,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Attach a debug subscriber to the live stream socket.
     Stream {
@@ -532,8 +560,33 @@ fn main() {
     }
 }
 
+fn parse_tool(s: &str) -> Result<csiq::foreign::Tool, String> {
+    csiq::foreign::Tool::from_name(s).ok_or_else(|| "expected vespercsi or feitcsi".into())
+}
+
+fn parse_width(s: &str) -> Result<csiq::Width, String> {
+    match csid::export::width_from_token(s) {
+        csiq::Width::Unknown(_) => Err("expected NOHT, HT20, HT40-, HT40+, 80MHz or 160MHz".into()),
+        w => Ok(w),
+    }
+}
+
 fn dispatch(cli: &Cli) -> Result<()> {
     match &cli.command {
+        Command::Retention {
+            captures,
+            prefix,
+            sent,
+            json,
+        } => {
+            let report = csid::retention::measure(captures, prefix, *sent)?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{report}");
+            }
+            Ok(())
+        }
         Command::SessionQuality {
             spool,
             run_id,
@@ -641,6 +694,16 @@ fn dispatch(cli: &Cli) -> Result<()> {
             commands::regdom_cmd(&global, interface, set.as_deref())
         }
         Command::Export { session, out } => commands::export_cmd(session, out.clone()),
+        Command::Import {
+            input,
+            tool,
+            width,
+            out,
+        } => {
+            let n = csid::export::import_tool(input, out, *tool, *width)?;
+            println!("wrote {} ({n} records)", out.display());
+            Ok(())
+        }
         Command::Stream { socket, limit } => commands::stream_cmd(socket, *limit),
         Command::Thermal { prometheus, write } => commands::thermal_cmd(*prometheus, write.clone()),
         Command::Bench {

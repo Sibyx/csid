@@ -1,0 +1,13 @@
+# Node config of the loss test (new binary). Every output path is private to the
+# test, so the fleet's status file, metrics and spool stay untouched.
+[node]
+spool = "/var/tmp/csid-loss/spool"
+status_path = "/var/tmp/csid-loss/status-new.json"
+session_textfile_dir = ""
+min_free_gb = 5
+
+[driver]
+vendor_oui = 0x001735
+csi_event_subcmd = 0x24
+attr_csi_hdr = 0x4d
+attr_csi_data = 0x4e

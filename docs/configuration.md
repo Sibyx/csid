@@ -170,6 +170,7 @@ valid group**, so an impossible capture fails at `validate` time. Run
 |---|---|---|
 | `mode` | string | `passive` (ambient traffic), `inject` (passive capture **plus** the paced monitor-mode injector configured under `[inject]`), `sta` (associated client, `[sta]`) or `ap` (this node's own access point, `[ap]`). The sidecar records it as `capture_mode` from 0.5.0. |
 | `duration` | duration | Human format: `30s`, `10m`, `4h`. Omit to run until stopped. systemd's `RuntimeMaxSec` remains the outer bound. |
+| `max_queue_mb` | int | Default 256, must be > 0. Memory the queue to the disk writer may hold. It fills only while the card does not accept writes. When it is full, new records are dropped and counted in `summary.loss.queue_dropped`. |
 
 ### `[inject]` (only read when `capture.mode = "inject"`)
 
@@ -193,6 +194,19 @@ fraction is `receiver records ÷ sent`.
 | `src_mac` | string | Source MAC — the analysis sentinel receivers filter on. |
 | `dst_mac` | string | Broadcast by default (unACKed, loss visible). |
 | `bitrate_mbps` | int | Legacy OFDM only (6/9/12/18/24/36/48/54), via the radiotap RATE field, so receivers see the 52-tone `legacy_ofdm` class on both bands. CCK rates are rejected — they carry no CSI. |
+| `seq_in_mac` | bool | Default `false`. **Retention test only.** Writes the frame's sequence number into the last three bytes of `src_mac` (addr2; addr3 keeps the fixed address), so each CSI record names the frame it came from. Needs a locally administered unicast `src_mac`, such as `02:4d:4e:00:00:00`. Every frame then looks like a new transmitter to the census, the burst metric, csiscope and time transfer, so never set it on an illuminator whose data will be analysed. |
+
+A retention test: set `seq_in_mac` on one node, capture passively on another, then
+run on the receiver's files, in capture order:
+
+```sh
+csid retention <segment>/capture.csiq.zst --prefix 02:4d:4e --sent <summary.inject.sent>
+```
+
+It prints the retained share, the duplicates, the longest gap and the gap lengths.
+Without `--sent`, loss before the first and after the last received frame is not
+visible. `sender unknown` counts records whose address the firmware replaced by its
+fill: a `lost` close to that number is not evidence of loss.
 
 ### `[ble]` — BLE co-capture
 

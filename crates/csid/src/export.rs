@@ -207,15 +207,54 @@ fn convert(
     labels: Option<&Labels>,
 ) -> Result<u64> {
     let input = File::open(raw).with_context(|| format!("opening {}", raw.display()))?;
-    let output = File::create(out).with_context(|| format!("creating {}", out.display()))?;
     let mut reader =
         csiq::raw::RawReader::new(BufReader::new(input), width).keeping_vendor_hdr(keep_vendor_hdr);
+    write_csiq(|| reader.next_record(), out, session, labels)
+}
 
+/// Convert a VesperCSI or FeitCSI record file to a `.csiq`.
+///
+/// The session block says which tool wrote the file and which clock, if any, is
+/// behind `unix_ts_ns`: a consumer cannot tell that from the records.
+pub fn import_tool(
+    input: &Path,
+    out: &Path,
+    tool: csiq::foreign::Tool,
+    width: csiq::Width,
+) -> Result<u64> {
+    let file = File::open(input).with_context(|| format!("opening {}", input.display()))?;
+    let mut reader = csiq::foreign::HeaderReader::new(BufReader::new(file), tool, width);
+    let session = serde_json::json!({
+        "imported_from": {
+            "tool": tool.name(),
+            "file": input.file_name().map(|n| n.to_string_lossy()),
+            "host_clock": tool.host_clock(),
+        },
+        "radio": { "width": width.as_str() },
+    });
+    let n = write_csiq(|| reader.next_record(), out, Some(&session), None)?;
+    if n == 0 {
+        anyhow::bail!(
+            "{} holds no {} record this build can read",
+            input.display(),
+            tool.name()
+        );
+    }
+    Ok(n)
+}
+
+fn write_csiq(
+    mut next: impl FnMut() -> csiq::Result<Option<csiq::CsiRecord>>,
+    out: &Path,
+    session: Option<&Value>,
+    labels: Option<&Labels>,
+) -> Result<u64> {
+    let output = File::create(out).with_context(|| format!("creating {}", out.display()))?;
     if is_compressed(out) {
         let enc = zstd::Encoder::new(BufWriter::new(output), ZSTD_LEVEL)
             .with_context(|| format!("starting zstd for {}", out.display()))?;
         let writer = csiq::Writer::new(enc, session).context("writing CSIQ header")?;
-        let (n, enc) = drain(&mut reader, writer, labels)?;
+        let (n, enc) = drain(&mut next, writer, labels)?;
         // `finish` writes zstd's frame epilogue. Without it the file decodes as
         // a truncated frame, which every reader reports as corruption rather
         // than as a missing flush.
@@ -226,7 +265,7 @@ fn convert(
 
     let writer =
         csiq::Writer::new(BufWriter::new(output), session).context("writing CSIQ header")?;
-    let (n, buffered) = drain(&mut reader, writer, labels)?;
+    let (n, buffered) = drain(&mut next, writer, labels)?;
     make_durable(buffered, out)?;
     Ok(n)
 }
@@ -267,21 +306,21 @@ fn make_durable(buffered: BufWriter<File>, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy every readable record from the raw stream into `writer`.
+/// Copy every readable record from the source into `writer`.
 ///
 /// Returns the record count and the underlying sink, so a compressed export can
-/// finish its frame. Split out of [`convert`] so the compressed and plain paths
-/// share one loop — the truncated-tail rule below is the kind of thing that
-/// drifts the moment it exists twice.
-fn drain<R: std::io::Read, W: std::io::Write>(
-    reader: &mut csiq::raw::RawReader<R>,
+/// finish its frame. Split out of [`write_csiq`] so the compressed and plain
+/// paths share one loop — the truncated-tail rule below is the kind of thing
+/// that drifts the moment it exists twice.
+fn drain<W: std::io::Write>(
+    next: &mut impl FnMut() -> csiq::Result<Option<csiq::CsiRecord>>,
     mut writer: csiq::Writer<W>,
     labels: Option<&Labels>,
 ) -> Result<(u64, W)> {
     let mut n = 0u64;
     let mut skipped = 0u64;
     loop {
-        match reader.next_record() {
+        match next() {
             Ok(Some(mut rec)) => {
                 // `n` is this record's index in the raw file: the key the
                 // sensing join used (`sensing::Labeler::label_raw`).
@@ -320,8 +359,12 @@ fn read_sidecar(path: &Path) -> Option<Value> {
 /// walks the same `capture.raw` and must read it the same way — a second copy
 /// of this table is a second thing to forget when a width is added.
 pub fn width_from_sidecar(v: &Value) -> Option<csiq::Width> {
-    let w = v.get("radio")?.get("width")?.as_str()?;
-    Some(match w {
+    Some(width_from_token(v.get("radio")?.get("width")?.as_str()?))
+}
+
+/// The width that [`csiq::Width::as_str`] spells as `token`.
+pub fn width_from_token(token: &str) -> csiq::Width {
+    match token {
         "NOHT" => csiq::Width::Noht,
         "HT20" => csiq::Width::Ht20,
         "HT40-" => csiq::Width::Ht40Minus,
@@ -330,5 +373,43 @@ pub fn width_from_sidecar(v: &Value) -> Option<csiq::Width> {
         "160MHz" => csiq::Width::W160,
         "320MHz" => csiq::Width::W320,
         _ => csiq::Width::Unknown(0),
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A VesperCSI-layout file becomes a container that names its origin.
+    #[test]
+    fn an_imported_file_keeps_its_records_and_names_its_tool() {
+        let dir = std::env::temp_dir().join(format!("csid-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, out) = (dir.join("v.dat"), dir.join("v.csiq.zst"));
+        let mut hdr = [0u8; csiq::raw::HEADER_LEN];
+        hdr[0..4].copy_from_slice(&(52u32 * 4).to_le_bytes());
+        hdr[12..20].copy_from_slice(&1_797_976_800_123_456u64.to_le_bytes());
+        hdr[46] = 1;
+        hdr[47] = 1;
+        hdr[52] = 52;
+        let one = [&hdr[..], &[1u8; 208][..]].concat();
+        std::fs::write(&input, one.repeat(3)).unwrap();
+
+        let tool = csiq::foreign::Tool::VesperCsi;
+        assert_eq!(
+            import_tool(&input, &out, tool, csiq::Width::Ht20).unwrap(),
+            3
+        );
+        let mut r = open_csiq(&out).unwrap();
+        let session = r.session().unwrap().clone();
+        assert_eq!(session["imported_from"]["tool"], "vespercsi");
+        assert_eq!(width_from_sidecar(&session), Some(csiq::Width::Ht20));
+        let rec = r.next_record().unwrap().unwrap();
+        assert_eq!(rec.unix_ts_ns, 1_797_976_800_123_456_000);
+        assert_eq!(rec.vendor_hdr.as_deref(), Some(&hdr[..]));
+
+        std::fs::write(&input, b"not a capture").unwrap();
+        assert!(import_tool(&input, &out, tool, csiq::Width::Ht20).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

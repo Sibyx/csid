@@ -127,6 +127,10 @@ pub struct Snapshot {
     pub capture_bytes: u64,
     pub live_sent: u64,
     pub live_dropped: u64,
+    /// Records lost between the driver and the disk, so far this session.
+    /// Absent in a document written by a csid that did not count them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<crate::sidecar::LossReport>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ble: Option<BleStatus>,
@@ -415,6 +419,7 @@ mod tests {
             capture_bytes: 5_452_800,
             live_sent: 7791,
             live_dropped: 0,
+            loss: None,
             ble: None,
         }
     }

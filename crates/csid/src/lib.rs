@@ -25,6 +25,7 @@
 //! | [`timesync`] | any (rx: Linux AF_PACKET) | Time transfer over the illumination stream: payload stamps, inter-node skew, the phone affine fit, `time_transfer.parquet` |
 //! | [`census`] | any (rx: Linux AF_PACKET) | Frame census: who is on the air from the raw 802.11 header, per minute, plus the beamforming-feedback frames that make BFI sensing possible |
 //! | [`survey`] | any (scan: Linux, execs `iw`) | Channel survey on the management radio at open and close — where the access points are |
+//! | [`retention`] | any | Which numbered frames became CSI records: the end-to-end loss test |
 //! | [`rawsock`] | Linux | The one `AF_PACKET` receive socket the two rows above share |
 //! | [`engine`], [`sinks`], [`notify`] | Linux | Session orchestration, the two sinks, `sd_notify` |
 //! | [`segment`] | any | Rotating a long capture into session-shaped segments that sync and prune while it runs |
@@ -66,6 +67,7 @@ pub mod nodestate;
 pub mod notify;
 pub mod radio;
 pub mod rawsock;
+pub mod retention;
 pub mod segment;
 pub mod sensing;
 pub mod session_quality;

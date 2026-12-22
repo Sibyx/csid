@@ -315,6 +315,35 @@ pub struct NodeStateSample {
     pub nic_temp_c: Option<i32>,
 }
 
+/// Records lost inside this node, between the driver and the disk.
+///
+/// It does NOT cover frames the radio never decoded, or CSI the firmware never
+/// reported. Those need a transmitter that numbers its frames; see
+/// `csid retention`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LossReport {
+    /// Netlink receive buffer the kernel granted (its doubled bookkeeping
+    /// bytes). Below 16 MiB the request was capped.
+    pub socket_buffer_bytes: u64,
+    /// Times the kernel reported the CSI socket full.
+    pub socket_overflows: u64,
+    /// Messages the kernel dropped on the CSI socket.
+    pub socket_lost: u64,
+    /// Bound of the queue to the disk writer, 0 when nothing is persisted.
+    pub queue_limit_bytes: u64,
+    /// Deepest that queue has been.
+    pub queue_peak_bytes: u64,
+    /// Records dropped because that queue was full.
+    pub queue_dropped: u64,
+}
+
+impl LossReport {
+    /// Records known to be lost inside this node.
+    pub fn total(&self) -> u64 {
+        self.socket_lost + self.queue_dropped
+    }
+}
+
 /// Close-time capture statistics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SummaryMeta {
@@ -335,6 +364,12 @@ pub struct SummaryMeta {
     pub empty_records: u64,
     pub mean_rate_hz: f64,
     pub live_dropped: u64,
+    /// Loss inside this node. On the session root only: a segment's sidecar
+    /// leaves it out, because the counters belong to the session and a zero
+    /// there would claim something nobody measured. Absent on a session
+    /// captured before the field existed, which is not the same as no loss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<LossReport>,
     /// Distinct tone counts observed (52 / 242 / 996 …).
     pub tone_counts: Vec<u16>,
     /// Injector totals — present only for `capture.mode = "inject"` sessions.
@@ -504,6 +539,9 @@ pub struct InjectMeta {
     pub src_mac: String,
     pub dst_mac: String,
     pub bitrate_mbps: u32,
+    /// The low three bytes of the source address carried the sequence number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seq_in_mac: bool,
 }
 
 /// BLE co-capture configuration as applied, plus the pseudonymisation scheme
@@ -796,6 +834,7 @@ impl Sidecar {
             rate_hz: cfg.inject.rate_hz,
             frame_bytes: cfg.inject.frame_bytes,
             src_mac: cfg.inject.src_mac.clone(),
+            seq_in_mac: cfg.inject.seq_in_mac,
             dst_mac: cfg.inject.dst_mac.clone(),
             bitrate_mbps: cfg.inject.bitrate_mbps,
         });

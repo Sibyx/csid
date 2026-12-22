@@ -15,7 +15,8 @@
 //! - [`live`] — one record per datagram for the live stream.
 //! - [`raw`] — parse the lossless driver-native `capture.raw` into records.
 //!
-//! All three share [`tlv`], so a field is defined exactly once.
+//! All three share [`tlv`], so a field is defined exactly once. [`foreign`]
+//! reads the record files of other Intel CSI tools into the same record.
 //!
 //! ## Timing rule
 //!
@@ -26,6 +27,7 @@
 
 pub mod container;
 pub mod error;
+pub mod foreign;
 pub mod live;
 pub mod raw;
 pub mod record;

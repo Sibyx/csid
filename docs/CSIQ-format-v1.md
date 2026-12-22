@@ -64,7 +64,7 @@ which carries:
 | filter | `frame_types`, `rate_n_flags_val`, `rate_n_flags_mask`, `count`, `timeout_us`, `fingerprint` |
 | environment | `hostname`, `kernel`, `driver_module`, `firmware`, `regdomain`, `cpu_governor`, `csid_version`, `build` |
 | lifecycle | `started_at`, `ended_at`, `status` |
-| summary | `records`, `empty_records`, `capture_bytes`, `mean_rate_hz`, `tone_counts`, `live_dropped` |
+| summary | `records`, `empty_records`, `capture_bytes`, `mean_rate_hz`, `tone_counts`, `live_dropped`, `loss` |
 
 Adding a group to the sidecar is **not** a CSIQ version bump. The block is
 opaque to the container, and a reader that does not know a group ignores it.

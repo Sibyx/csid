@@ -8,7 +8,6 @@
 //! `summary.loss` for the part this node can explain. The rest was lost before
 //! the kernel handed the record over.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -20,6 +19,9 @@ use crate::inject::{mac_seq, MAC_SEQ_MODULUS};
 /// losses point at the air, long runs at a stall.
 pub const GAP_BINS: [&str; 4] = ["1", "2-9", "10-99", "100+"];
 
+/// What the firmware writes when it does not name the transmitter (0xdeadbeef).
+pub const FILL_MAC: [u8; 6] = [0xef, 0xbe, 0xad, 0xde, 0xad, 0xde];
+
 /// The result of one walk.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Retention {
@@ -27,6 +29,12 @@ pub struct Retention {
     pub records: u64,
     /// Records from anyone else. Not an error: the channel is shared.
     pub other_records: u64,
+    /// Records whose address is the firmware's fill ([`FILL_MAC`]).
+    ///
+    /// The AX210 writes it for ambient broadcast frames. No numbered frame was
+    /// ever seen to get it, but if one did, it would be counted as lost although
+    /// its CSI arrived. So a `lost` close to this number is not evidence of loss.
+    pub fill_records: u64,
     /// Distinct frames that produced a record.
     pub unique: u64,
     /// Records that repeat a frame already seen.
@@ -130,29 +138,32 @@ fn parse_prefix(s: &str) -> Result<[u8; 3]> {
 pub fn measure(captures: &[PathBuf], prefix: &str, sent: Option<u64>) -> Result<Retention> {
     let prefix = parse_prefix(prefix)?;
     let mut seqs = Vec::new();
-    let mut other = 0u64;
+    let (mut other, mut fill) = (0u64, 0u64);
     for path in captures {
         each_mac(path, |mac| match mac_seq(mac, prefix) {
             Some(s) => seqs.push(s),
+            None if mac == FILL_MAC => fill += 1,
             None => other += 1,
         })
         .with_context(|| format!("reading {}", path.display()))?;
     }
-    Ok(reduce(seqs, other, sent))
+    Ok(Retention {
+        fill_records: fill,
+        ..reduce(seqs, other, sent)
+    })
 }
 
 fn each_mac(path: &Path, mut f: impl FnMut([u8; 6])) -> Result<()> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)?;
-    let file = std::io::Cursor::new(magic).chain(file);
-    if magic == csiq::MAGIC {
-        let mut r = csiq::container::Reader::new(file)?;
+    // By name, as every other reader here does: `.csiq` or `.csiq.zst` is an
+    // export, anything else is the raw stream.
+    if path.to_string_lossy().contains(".csiq") {
+        let mut r = crate::export::open_csiq(path)?;
         while let Some(rec) = r.next_record()? {
             f(rec.src_mac);
         }
     } else {
         // The width labels a record and does not change how it is read.
+        let file = std::io::BufReader::new(std::fs::File::open(path)?);
         let mut r = csiq::raw::RawReader::new(file, csiq::Width::Ht20);
         while let Some(rec) = r.next_record()? {
             f(rec.src_mac);
@@ -169,10 +180,16 @@ impl std::fmt::Display for Retention {
             "first to last received; loss outside that span is not visible"
         };
         writeln!(f, "expected      {:>12}  ({basis})", self.expected)?;
-        writeln!(f, "retained      {:>12}  ({:.4} %)", self.unique, self.retained * 100.0)?;
+        writeln!(
+            f,
+            "retained      {:>12}  ({:.4} %)",
+            self.unique,
+            self.retained * 100.0
+        )?;
         writeln!(f, "lost          {:>12}", self.lost)?;
         writeln!(f, "duplicates    {:>12}", self.duplicates)?;
         writeln!(f, "other senders {:>12}", self.other_records)?;
+        writeln!(f, "sender unknown{:>12}", self.fill_records)?;
         writeln!(f, "longest gap   {:>12}  frames", self.longest_gap)?;
         for (label, n) in GAP_BINS.iter().zip(self.gaps) {
             writeln!(f, "gaps of {label:<5} {n:>12}")?;
@@ -222,6 +239,44 @@ mod tests {
         let r = reduce([], 7, None);
         assert_eq!((r.expected, r.lost, r.retained), (0, 0, 0.0));
         assert_eq!(r.other_records, 7);
+    }
+
+    /// Sender to report, through the real file writer: numbered addresses go
+    /// into a raw capture and its CSIQ export, and both read back the same.
+    #[test]
+    fn a_raw_capture_and_its_csiq_export_give_the_same_answer() {
+        let dir = std::env::temp_dir().join(format!("csid-retention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sink = crate::sinks::DurableSink::create(&dir, Default::default()).unwrap();
+        let base = [0x02, 0x4d, 0x4e, 0, 0, 0];
+        for seq in (0u64..100).filter(|s| s % 10 != 3) {
+            let mut hdr = vec![0u8; csiq::raw::HEADER_LEN];
+            hdr[46] = 2; // nrx
+            hdr[47] = 1; // ntx
+            hdr[52..54].copy_from_slice(&52u16.to_le_bytes());
+            let mac = match seq {
+                50 => FILL_MAC, // as if the firmware had not named this one
+                _ => crate::inject::numbered_mac(base, seq),
+            };
+            hdr[68..74].copy_from_slice(&mac);
+            sink.write(&crate::source::RawCsiMessage {
+                hdr,
+                csi: vec![1; 52 * 2 * 4],
+                unix_ts_ns: 1,
+            })
+            .unwrap();
+        }
+        let raw = sink.finish().unwrap();
+        let export = dir.join(crate::export::CSIQ_NAME);
+        crate::export::raw_to_csiq_with_session(&raw, &export, csiq::Width::Ht20, None).unwrap();
+
+        let from_raw = measure(&[raw], "02:4d:4e", Some(100)).unwrap();
+        let from_csiq = measure(&[export], "02:4d:4e", Some(100)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((from_raw.unique, from_raw.lost), (89, 11));
+        assert_eq!((from_raw.fill_records, from_raw.other_records), (1, 0));
+        assert_eq!(from_raw.gaps, [11, 0, 0, 0]);
+        assert_eq!(from_raw, from_csiq);
     }
 
     #[test]

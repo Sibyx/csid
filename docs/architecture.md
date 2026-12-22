@@ -28,8 +28,8 @@ to surround the data with enough provenance to stay interpretable.
 [RX thread]  pinned · SCHED_RR 50
    recv() → stamp unix_ts_ns → hand off.  Nothing else happens here.
       │
-      ├── unbounded channel ──→ [durable thread] ──→ capture.raw   (LOSSLESS)
-      │                                              verbatim driver bytes
+      ├── byte-bounded queue ─→ [durable thread] ──→ capture.raw   (DROPS COUNTED)
+      │   capture.max_queue_mb                       verbatim driver bytes
       │
       └── bounded channel ────→ [live thread] ────→ CSIQ datagrams (BEST EFFORT)
           try_send, drop-newest                     /run/csid/live.sock
@@ -59,16 +59,39 @@ shipping live streaming in v1 safe rather than reckless. It is enforced
 structurally, not by discipline:
 
 - The two consumers sit behind **separate channels with different policies**.
-  The durable channel is unbounded; the live channel is bounded and its producer
-  uses `try_send`, which cannot block.
+  The durable queue is bounded in bytes and never makes its producer wait. The
+  live channel is bounded in records and its producer uses `try_send`, which
+  cannot block.
 - A slow, absent, or dead subscriber therefore manifests as a rising
   `live_dropped` counter — never as backpressure reaching the RX thread.
 - The RX thread performs no parsing, no encoding, no I/O. CSIQ encoding happens
   on the live thread; raw framing on the durable thread.
 
-The only backpressure that can reach the RX thread is the kernel's netlink
-socket buffer (sized to 8 MiB), which at the measured ceiling of ~0.5 MB/s never
-fills.
+### Where a record can be lost, and where that is counted
+
+Three buffers stand between the driver and the disk. Each has a bound, so each
+can lose records. Every loss from the socket onwards is counted, in
+`summary.loss` of the session's sidecar, in `loss` of `/run/csid/status.json`,
+and in a journal warning at the next heartbeat.
+
+| Buffer | Bound | When it fills | Counted as |
+|---|---|---|---|
+| Netlink socket | 8 MiB requested with `SO_RCVBUFFORCE`, 16 MiB in the kernel's bookkeeping | The RX thread does not run | `socket_overflows` (episodes), `socket_lost` (messages) |
+| Durable queue | `capture.max_queue_mb`, 256 MiB | The card does not accept writes | `queue_dropped`, with `queue_peak_bytes` for how close it came |
+| `BufWriter` | 1 MiB | It blocks the durable thread, and the queue above absorbs it | not a loss point |
+
+Up to 0.10.0 the first two rows were different. The socket was sized with
+`SO_RCVBUF`, which `net.core.rmem_max` capped at 212,992 bytes on the fleet, and
+the first `ENOBUFS` ended the session. The queue had no bound, so a stalled card
+spent the node's memory.
+
+An `ENOBUFS` episode costs more than one message. Netlink then refuses every
+message until the reader has emptied the socket.
+
+The driver drops a record without a trace when it cannot allocate the message,
+and the firmware may not report a frame at all. Neither is visible here. To
+measure them, number the frames at the transmitter (`inject.seq_in_mac`) and run
+`csid retention` on the receiver's capture.
 
 ### Why realtime scheduling
 
@@ -154,6 +177,8 @@ exercised on the target.
 | Tune fails | Retried once after 500 ms (6 GHz `-EIO` quirk); then session fails, sidecar `status=failed` |
 | debugfs missing | Session fails before capture; `csid doctor` explains why |
 | Netlink source dies mid-session | RX thread stops, channels drain, capture closes cleanly with what was captured |
+| CSI socket overflows (`ENOBUFS`) | Counted in `summary.loss`; capture continues |
+| Card stops accepting writes | Records queue up to `capture.max_queue_mb`, then new ones are dropped and counted; capture continues |
 | Live subscriber absent or slow | `live_dropped` rises; durable capture unaffected |
 | Durable writer fails | Capture stops (data integrity is the priority), sidecar records the failure |
 | Summary computation fails | Logged; sidecar written without summary; raw capture intact |

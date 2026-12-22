@@ -1,0 +1,24 @@
+# Passive receive on the fleet's illuminated channel. No BLE, no census, no
+# burst textfile, no live socket: those belong to the running services.
+experiment = "loss-test"
+tag = "csid loss accounting test, not a measurement"
+
+[radio]
+interface = "wlp1s0"
+monitor = "wlp1s0mon0"
+channel = 48
+width = "HT20"
+interval_us = 0
+
+[capture]
+mode = "passive"
+duration = "10m"
+
+[timesync]
+enabled = true
+
+[stream]
+enabled = false
+
+[export]
+on_close = true

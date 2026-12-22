@@ -79,6 +79,21 @@ pub fn parse_mac(s: &str) -> [u8; 6] {
     out
 }
 
+/// Sequence numbers a source address can carry before it repeats (24 bits).
+pub const MAC_SEQ_MODULUS: u32 = 1 << 24;
+
+/// `base` with the low 24 bits of `seq` in its last three bytes, big-endian so
+/// that the address reads in order in a packet dump.
+pub fn numbered_mac(base: [u8; 6], seq: u64) -> [u8; 6] {
+    let s = (seq as u32 % MAC_SEQ_MODULUS).to_be_bytes();
+    [base[0], base[1], base[2], s[1], s[2], s[3]]
+}
+
+/// The sequence number in `mac`, or `None` when it is not under `prefix`.
+pub fn mac_seq(mac: [u8; 6], prefix: [u8; 3]) -> Option<u32> {
+    (mac[..3] == prefix).then(|| u32::from_be_bytes([0, mac[3], mac[4], mac[5]]))
+}
+
 /// Build one injectable frame: radiotap header + 802.11 data header + payload.
 ///
 /// **Exactly one authority sets the rate.** Which one depends on
@@ -109,7 +124,12 @@ pub fn build_frame(cfg: &InjectConfig, seq: u64, tx_unix_ns: u64) -> Vec<u8> {
     let driver_owns_rate = cfg.monitor_tx_rate != 0;
     let radiotap_len: usize = if driver_owns_rate { 8 } else { 9 };
 
-    let src = parse_mac(&cfg.src_mac);
+    let bssid = parse_mac(&cfg.src_mac);
+    let src = if cfg.seq_in_mac {
+        numbered_mac(bssid, seq)
+    } else {
+        bssid
+    };
     let dst = parse_mac(&cfg.dst_mac);
     let mpdu_len = cfg.frame_bytes.max(HDR80211_LEN + 20);
     let mut f = Vec::with_capacity(radiotap_len + mpdu_len);
@@ -129,8 +149,8 @@ pub fn build_frame(cfg: &InjectConfig, seq: u64, tx_unix_ns: u64) -> Vec<u8> {
     f.extend_from_slice(&[0x08, 0x00]); // FC: type data, subtype data
     f.extend_from_slice(&[0x00, 0x00]); // duration
     f.extend_from_slice(&dst); // addr1: receiver
-    f.extend_from_slice(&src); // addr2: the sentinel
-    f.extend_from_slice(&src); // addr3: BSSID (= sentinel; no BSS exists)
+    f.extend_from_slice(&src); // addr2: the sentinel, numbered in a retention test
+    f.extend_from_slice(&bssid); // addr3: BSSID (= sentinel; no BSS exists)
     f.extend_from_slice(&(((seq as u16) & 0x0fff) << 4).to_le_bytes()); // seq ctrl
 
     // -- payload ----------------------------------------------------------
@@ -396,6 +416,23 @@ mod tests {
 
     fn cfg() -> InjectConfig {
         InjectConfig::default()
+    }
+
+    #[test]
+    fn a_numbered_frame_carries_its_sequence_in_addr2_only() {
+        let mut c = cfg();
+        c.seq_in_mac = true;
+        c.src_mac = "02:4d:4e:00:00:00".into();
+        let seq = 0x01_02_03_04; // past 24 bits: the top byte must fall away
+        let f = build_frame(&c, seq, 0);
+        assert_eq!(f[19..25], [0x02, 0x4d, 0x4e, 0x02, 0x03, 0x04]);
+        assert_eq!(f[25..31], [0x02, 0x4d, 0x4e, 0, 0, 0]);
+        // The payload still carries the full number.
+        assert_eq!(u64::from_le_bytes(f[37..45].try_into().unwrap()), seq);
+
+        let mac: [u8; 6] = f[19..25].try_into().unwrap();
+        assert_eq!(mac_seq(mac, [0x02, 0x4d, 0x4e]), Some(0x02_03_04));
+        assert_eq!(mac_seq(mac, [0x02, 0x4d, 0x4f]), None);
     }
 
     #[test]

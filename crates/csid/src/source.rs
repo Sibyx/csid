@@ -51,6 +51,31 @@ pub trait CsiSource: Send {
     /// those gaps to observe the stop flag, so a session always tears down
     /// promptly even on a silent channel.
     fn recv(&mut self) -> Result<Option<RawCsiMessage>>;
+
+    /// What the kernel dropped before this source could read it.
+    ///
+    /// A source that cannot lose a message (a test double) keeps the default.
+    fn stats(&mut self) -> SourceStats {
+        SourceStats::default()
+    }
+}
+
+/// Loss between the driver and this process, as the kernel accounts for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceStats {
+    /// The receive buffer the kernel granted, in its own bookkeeping bytes.
+    /// Linux doubles the requested value to cover `sk_buff` overhead, so a
+    /// request of 8 MiB that was honoured reads back as 16 MiB.
+    pub buffer_bytes: u64,
+    /// Overflow EPISODES: how many times `recv` returned `ENOBUFS`.
+    pub overflows: u64,
+    /// Messages the kernel dropped on this socket (`sk_drops`).
+    ///
+    /// Not the same number as `overflows`. After one overflow netlink marks the
+    /// socket congested and refuses every message until the reader has drained
+    /// the queue to empty (`netlink_attachskb`, `netlink_rcv_wake`), so one
+    /// episode costs as many messages as arrive during the drain.
+    pub lost: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -126,7 +151,100 @@ mod linux {
     /// Socket receive buffer. This is the shock absorber that lets the RX
     /// thread hand off without the kernel dropping events during a scheduling
     /// hiccup (measured p99.9 delivery stall: 5.4 ms).
+    ///
+    /// Requested with `SO_RCVBUFFORCE`, because a plain `SO_RCVBUF` is silently
+    /// capped at `net.core.rmem_max`.
     const SO_RCVBUF_BYTES: libc::c_int = 8 * 1024 * 1024;
+
+    /// `SO_MEMINFO` (Linux 4.12): an array of `u32` socket counters.
+    const SO_MEMINFO: libc::c_int = 55;
+    /// Index of `SK_MEMINFO_DROPS` in that array, and the array's length.
+    const SK_MEMINFO_DROPS: usize = 8;
+    const SK_MEMINFO_VARS: usize = 9;
+
+    /// Ask for a receive buffer of `want` bytes and return what was granted, in
+    /// the kernel's doubled bookkeeping bytes.
+    ///
+    /// `SO_RCVBUFFORCE` ignores `rmem_max` and needs `CAP_NET_ADMIN`, which the
+    /// `csid@` unit grants. Without it the plain option is the fallback, and
+    /// the value read back says how much of the request survived.
+    pub(super) fn set_receive_buffer(fd: RawFd, want: libc::c_int) -> io::Result<u64> {
+        let set = |opt: libc::c_int| unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                &want as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set(libc::SO_RCVBUFFORCE) != 0 && set(libc::SO_RCVBUF) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut got: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &mut got as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(got.max(0) as u64)
+    }
+
+    /// Messages the kernel has dropped on `fd` since it was opened, or `None`
+    /// where the kernel cannot say.
+    pub(super) fn socket_drops(fd: RawFd) -> Option<u64> {
+        let mut info = [0u32; SK_MEMINFO_VARS];
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_MEMINFO,
+                info.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        let read = len as usize / std::mem::size_of::<u32>();
+        (rc == 0 && read > SK_MEMINFO_DROPS).then(|| u64::from(info[SK_MEMINFO_DROPS]))
+    }
+
+    /// One `recv`. `Ok(None)` on poll timeout (`SO_RCVTIMEO` expiry).
+    ///
+    /// `ENOBUFS` is not a broken socket. It is the kernel saying, once, that
+    /// messages were dropped because the buffer was full. The messages already
+    /// queued are intact and the next `recv` returns them, so the episode is
+    /// counted and the read goes on. Ending the session here would turn a gap
+    /// of milliseconds into the loss of every remaining hour.
+    pub(super) fn recv_into(
+        fd: RawFd,
+        buf: &mut [u8],
+        overflows: &mut u64,
+    ) -> Result<Option<usize>> {
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            if n >= 0 {
+                return Ok(Some(n as usize));
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENOBUFS) {
+                *overflows += 1;
+                continue;
+            }
+            match e.kind() {
+                io::ErrorKind::Interrupted => continue, // EINTR: retry
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => return Ok(None),
+                _ => anyhow::bail!("netlink recv: {e}"),
+            }
+        }
+    }
 
     /// How long `recv` waits before returning `Ok(None)` so the capture thread
     /// can check its stop flag.
@@ -189,6 +307,7 @@ mod linux {
         family_id: u16,
         driver: DriverConfig,
         buf: Vec<u8>,
+        stats: SourceStats,
     }
 
     impl NetlinkSource {
@@ -209,13 +328,18 @@ mod linux {
             }
 
             // Enlarge the kernel-side receive buffer before anything can flow.
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVBUF,
-                    &SO_RCVBUF_BYTES as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            // Never fatal: a small buffer is a risk of loss, and the loss is
+            // now counted. A session that does not start loses everything.
+            let buffer_bytes = set_receive_buffer(fd, SO_RCVBUF_BYTES).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not size the CSI socket receive buffer");
+                0
+            });
+            if buffer_bytes < 2 * SO_RCVBUF_BYTES as u64 {
+                tracing::warn!(
+                    requested = SO_RCVBUF_BYTES,
+                    granted = buffer_bytes / 2,
+                    "the kernel capped the CSI socket receive buffer (CAP_NET_ADMIN missing?); \
+                     a stall of the RX thread loses records sooner"
                 );
             }
 
@@ -257,6 +381,10 @@ mod linux {
                 family_id: 0,
                 driver: driver.clone(),
                 buf: vec![0u8; RECV_BUF],
+                stats: SourceStats {
+                    buffer_bytes,
+                    ..SourceStats::default()
+                },
             };
 
             src.family_id = src.resolve_family("nl80211")?;
@@ -273,6 +401,7 @@ mod linux {
                 wiphy,
                 oui = format_args!("0x{:06x}", driver.vendor_oui),
                 subcmd = format_args!("0x{:02x}", driver.csi_event_subcmd),
+                receive_buffer = src.stats.buffer_bytes,
                 "registered for CSI vendor events (unicast to this socket)"
             );
             Ok(src)
@@ -388,25 +517,7 @@ mod linux {
 
         /// `Ok(None)` on poll timeout (`SO_RCVTIMEO` expiry).
         fn recv_raw(&mut self) -> Result<Option<usize>> {
-            loop {
-                let n = unsafe {
-                    libc::recv(
-                        self.fd,
-                        self.buf.as_mut_ptr() as *mut libc::c_void,
-                        self.buf.len(),
-                        0,
-                    )
-                };
-                if n < 0 {
-                    let e = io::Error::last_os_error();
-                    match e.kind() {
-                        io::ErrorKind::Interrupted => continue, // EINTR: retry
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => return Ok(None),
-                        _ => anyhow::bail!("netlink recv: {e}"),
-                    }
-                }
-                return Ok(Some(n as usize));
-            }
+            recv_into(self.fd, &mut self.buf, &mut self.stats.overflows)
         }
 
         /// Extract the CSI header/matrix blobs from one vendor-event message.
@@ -483,6 +594,13 @@ mod linux {
                 }
                 // Nothing of ours in this datagram — keep listening.
             }
+        }
+
+        fn stats(&mut self) -> SourceStats {
+            if let Some(lost) = socket_drops(self.fd) {
+                self.stats.lost = lost;
+            }
+            self.stats
         }
     }
 
@@ -583,5 +701,129 @@ mod linux {
                  be up and LAR enabled (`options iwlwifi lar_disable=0`, iax patch 0024)"
             )
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const GROUP: u32 = 1 << 4;
+
+        /// A `NETLINK_USERSOCK` socket: the netlink receive path with no driver
+        /// behind it, so a full buffer can be produced on any Linux machine.
+        /// `None` when the process may not join a multicast group.
+        fn usersock(groups: u32) -> Option<RawFd> {
+            unsafe {
+                let fd = libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_USERSOCK,
+                );
+                assert!(fd >= 0, "{}", io::Error::last_os_error());
+                let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+                addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+                addr.nl_groups = groups;
+                let rc = libc::bind(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of_val(&addr) as libc::socklen_t,
+                );
+                if rc != 0 {
+                    let e = io::Error::last_os_error();
+                    assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}");
+                    libc::close(fd);
+                    return None;
+                }
+                let tv = libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 20_000,
+                };
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    &tv as *const _ as *const libc::c_void,
+                    std::mem::size_of_val(&tv) as libc::socklen_t,
+                );
+                Some(fd)
+            }
+        }
+
+        /// Multicast, because the kernel raises `ENOBUFS` for a full receiver
+        /// there and for kernel senders. A userspace unicast sender is told
+        /// `EAGAIN` instead, and the receiver never learns of it.
+        fn publish(fd: RawFd, n: usize) {
+            let msg = [7u8; 1024];
+            unsafe {
+                let mut dst: libc::sockaddr_nl = std::mem::zeroed();
+                dst.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+                dst.nl_groups = GROUP;
+                for _ in 0..n {
+                    libc::sendto(
+                        fd,
+                        msg.as_ptr() as *const libc::c_void,
+                        msg.len(),
+                        0,
+                        &dst as *const _ as *const libc::sockaddr,
+                        std::mem::size_of_val(&dst) as libc::socklen_t,
+                    );
+                }
+            }
+        }
+
+        fn drain(fd: RawFd, overflows: &mut u64) -> u64 {
+            let mut buf = vec![0u8; 4096];
+            let mut n = 0;
+            while recv_into(fd, &mut buf, overflows).unwrap().is_some() {
+                n += 1;
+            }
+            n
+        }
+
+        #[test]
+        fn an_overflow_is_counted_and_the_socket_keeps_delivering() {
+            let Some(rx) = usersock(GROUP) else {
+                eprintln!("SKIPPED: joining a netlink group needs CAP_NET_ADMIN");
+                return;
+            };
+            let tx = usersock(0).unwrap();
+            let granted = set_receive_buffer(rx, 32 * 1024).unwrap();
+            assert_eq!(granted, 64 * 1024, "Linux doubles a request below the cap");
+
+            publish(tx, 500);
+            let mut overflows = 0;
+            let received = drain(rx, &mut overflows);
+            let lost = socket_drops(rx).unwrap();
+            assert!(received > 0 && lost > 0, "received {received}, lost {lost}");
+            assert_eq!(received + lost, 500, "every message is accounted for");
+            // One episode, many messages: the reason both are counted.
+            assert_eq!(overflows, 1);
+
+            // The session goes on. Before the fix the first ENOBUFS ended it.
+            publish(tx, 5);
+            assert_eq!(drain(rx, &mut overflows), 5);
+            assert_eq!((overflows, socket_drops(rx).unwrap()), (1, lost));
+            unsafe {
+                libc::close(rx);
+                libc::close(tx);
+            }
+        }
+
+        /// With `CAP_NET_ADMIN` the full request must survive `rmem_max`.
+        /// Without it the readback must admit the cap instead of hiding it.
+        #[test]
+        fn the_granted_buffer_is_what_the_kernel_says() {
+            let fd = usersock(0).unwrap();
+            let granted = set_receive_buffer(fd, SO_RCVBUF_BYTES).unwrap();
+            let max: u64 = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let full = 2 * SO_RCVBUF_BYTES as u64;
+            eprintln!("granted {granted}, full request {full}, rmem_max {max}");
+            assert!(granted == full || granted == 2 * max, "granted {granted}");
+            unsafe { libc::close(fd) };
+        }
     }
 }

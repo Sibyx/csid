@@ -4,9 +4,11 @@
 //! block, slow, or lose data for the durable path. They are separate channels
 //! with separate policies —
 //!
-//! - [`DurableSink`] is lossless. It receives over an unbounded channel; the
-//!   only backpressure that can reach the RX thread is the kernel netlink
-//!   receive buffer, which at the measured ~0.5 MB/s ceiling never fills.
+//! - [`DurableSink`] receives over [`durable_queue`], which is bounded in BYTES
+//!   and deep enough to ride out an SD card that stops accepting writes. The RX
+//!   thread never waits on it. If the bound is reached the new record is dropped
+//!   and counted, because the alternative is a node that runs out of memory and
+//!   loses the session. Every loss on this path is in [`crate::sidecar::LossReport`].
 //! - [`LiveSink`] is best-effort. It receives over a *bounded* channel whose
 //!   producer uses `try_send`, so a slow or absent subscriber shows up as a
 //!   rising dropped counter, never as a stalled capture.
@@ -18,7 +20,8 @@ use std::net::UdpSocket;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -61,6 +64,19 @@ pub struct Counters {
     pub live_dropped: AtomicU64,
     /// Live datagrams successfully sent.
     pub live_sent: AtomicU64,
+    /// Granted netlink receive buffer; see [`crate::source::SourceStats`].
+    pub socket_buffer_bytes: AtomicU64,
+    /// `ENOBUFS` episodes on the CSI socket.
+    pub socket_overflows: AtomicU64,
+    /// Messages the kernel dropped on the CSI socket.
+    pub socket_lost: AtomicU64,
+    /// Records dropped because the durable queue was at its bound.
+    pub queue_dropped: AtomicU64,
+    /// Deepest the durable queue has been, in bytes. How close a session came
+    /// to losing records, which a drop counter of zero cannot say.
+    pub queue_peak_bytes: AtomicU64,
+    /// The durable queue's bound in bytes. Zero when nothing is persisted.
+    pub queue_limit_bytes: AtomicU64,
 }
 
 impl Counters {
@@ -78,6 +94,117 @@ impl Counters {
     pub fn empty(&self) -> u64 {
         self.empty_records.load(Ordering::Relaxed)
     }
+
+    /// Copy the source's own loss accounting in. Called by the RX thread, which
+    /// owns the source.
+    pub fn set_source_stats(&self, s: crate::source::SourceStats) {
+        self.socket_buffer_bytes
+            .store(s.buffer_bytes, Ordering::Relaxed);
+        self.socket_overflows.store(s.overflows, Ordering::Relaxed);
+        self.socket_lost.store(s.lost, Ordering::Relaxed);
+    }
+
+    /// Every loss the daemon can see between the driver and the disk.
+    pub fn loss(&self) -> crate::sidecar::LossReport {
+        crate::sidecar::LossReport {
+            socket_buffer_bytes: self.socket_buffer_bytes.load(Ordering::Relaxed),
+            socket_overflows: self.socket_overflows.load(Ordering::Relaxed),
+            socket_lost: self.socket_lost.load(Ordering::Relaxed),
+            queue_limit_bytes: self.queue_limit_bytes.load(Ordering::Relaxed),
+            queue_peak_bytes: self.queue_peak_bytes.load(Ordering::Relaxed),
+            queue_dropped: self.queue_dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Heap and channel overhead charged per queued record, beside its payload: two
+/// allocations, the `Arc`, the struct and the channel slot. An estimate, rounded
+/// up. It matters only for tiny records, where the payload alone would let the
+/// queue hold more memory than its bound says.
+const QUEUE_OVERHEAD_BYTES: u64 = 256;
+
+fn queue_cost(msg: &RawCsiMessage) -> u64 {
+    msg.hdr.len() as u64 + msg.csi.len() as u64 + QUEUE_OVERHEAD_BYTES
+}
+
+/// What became of a record offered to the durable queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Queued,
+    /// The queue is at its bound. The record is gone and has been counted.
+    Dropped,
+    /// The writer thread has ended.
+    Closed,
+}
+
+/// Producer half of the durable queue. Never blocks.
+pub struct DurableQueue {
+    tx: mpsc::Sender<Arc<RawCsiMessage>>,
+    depth: Arc<AtomicU64>,
+    counters: Arc<Counters>,
+    limit: u64,
+}
+
+/// Consumer half, held by the durable writer thread.
+pub struct DurableQueueReader {
+    rx: mpsc::Receiver<Arc<RawCsiMessage>>,
+    depth: Arc<AtomicU64>,
+}
+
+/// The queue between the RX thread and the durable writer, bounded in bytes.
+///
+/// In bytes and not in records, because a record is 0.7 KB on a 20 MHz legacy
+/// channel and 16 KB on a 160 MHz one, so a record count that is safe for the
+/// second is needlessly small for the first.
+pub fn durable_queue(limit: u64, counters: Arc<Counters>) -> (DurableQueue, DurableQueueReader) {
+    let (tx, rx) = mpsc::channel();
+    let depth = Arc::new(AtomicU64::new(0));
+    counters.queue_limit_bytes.store(limit, Ordering::Relaxed);
+    (
+        DurableQueue {
+            tx,
+            depth: depth.clone(),
+            counters,
+            limit,
+        },
+        DurableQueueReader { rx, depth },
+    )
+}
+
+impl DurableQueue {
+    /// Hand a record over, or drop and count it when the queue is full.
+    ///
+    /// The NEW record is dropped, so what is lost is one contiguous gap and
+    /// everything already queued still reaches the disk in order.
+    pub fn offer(&self, msg: Arc<RawCsiMessage>) -> Offer {
+        let cost = queue_cost(&msg);
+        // One producer: nothing else raises the depth between this load and the
+        // add, and a concurrent subtraction only makes room.
+        let depth = self.depth.load(Ordering::Relaxed) + cost;
+        if depth > self.limit {
+            self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed);
+            return Offer::Dropped;
+        }
+        self.depth.fetch_add(cost, Ordering::Relaxed);
+        self.counters
+            .queue_peak_bytes
+            .fetch_max(depth, Ordering::Relaxed);
+        match self.tx.send(msg) {
+            Ok(()) => Offer::Queued,
+            Err(_) => Offer::Closed,
+        }
+    }
+}
+
+impl DurableQueueReader {
+    pub fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<Arc<RawCsiMessage>, mpsc::RecvTimeoutError> {
+        let msg = self.rx.recv_timeout(timeout)?;
+        self.depth.fetch_sub(queue_cost(&msg), Ordering::Relaxed);
+        Ok(msg)
+    }
 }
 
 /// Does this raw CSI payload carry any channel estimate at all?
@@ -89,7 +216,7 @@ pub fn payload_is_empty(csi: &[u8]) -> bool {
     csi.is_empty() || csi.iter().all(|&b| b == 0)
 }
 
-/// Lossless writer of the driver-native raw stream.
+/// Writer of the driver-native raw stream: everything it is given reaches the file.
 ///
 /// The on-disk framing is byte-compatible with the upstream `iaxcsi` output, so
 /// every existing reader (`csi_parse.py`, `csiq::raw`) works unchanged:
@@ -150,8 +277,9 @@ impl DurableSink {
     /// This is the only blocking work on the durable thread, and it is
     /// deliberately kept to flush + fsync + create: the expensive part
     /// (CSIQ export) happens on the sealer thread. Records that arrive during
-    /// the rotation queue in the unbounded durable channel and drain
-    /// immediately after, so a rotation costs latency, never data.
+    /// the rotation wait in the durable queue and drain immediately after, so a
+    /// rotation costs latency. It costs data only if the card stalls for longer
+    /// than `capture.max_queue_mb` holds, and then the loss is counted.
     pub fn rotate(&mut self, dir: &Path) -> Result<PathBuf> {
         self.out
             .flush()
@@ -305,6 +433,64 @@ mod tests {
         let mut first_byte = [0u8; 208];
         first_byte[0] = 1;
         assert!(!payload_is_empty(&first_byte));
+    }
+
+    fn record(csi_len: usize) -> Arc<RawCsiMessage> {
+        Arc::new(RawCsiMessage {
+            hdr: vec![0; 272],
+            csi: vec![1; csi_len],
+            unix_ts_ns: 1,
+        })
+    }
+
+    /// A card that stops accepting writes must cost a counted gap, not memory.
+    #[test]
+    fn a_stalled_writer_costs_a_counted_gap_and_no_more_memory_than_the_bound() {
+        let counters = Arc::new(Counters::default());
+        let cost = queue_cost(&record(416));
+        let (tx, rx) = durable_queue(10 * cost, counters.clone());
+
+        let offers: Vec<Offer> = (0..15).map(|_| tx.offer(record(416))).collect();
+        assert_eq!(offers[..10], [Offer::Queued; 10]);
+        assert_eq!(offers[10..], [Offer::Dropped; 5]);
+
+        let loss = counters.loss();
+        assert_eq!(loss.queue_dropped, 5);
+        assert_eq!(loss.queue_peak_bytes, 10 * cost);
+        assert_eq!(loss.queue_limit_bytes, 10 * cost);
+
+        // The writer recovers: everything queued before the gap is still there,
+        // and the queue admits again.
+        let wait = Duration::from_millis(1);
+        for _ in 0..10 {
+            rx.recv_timeout(wait).unwrap();
+        }
+        assert!(rx.recv_timeout(wait).is_err());
+        assert_eq!(tx.offer(record(416)), Offer::Queued);
+        assert_eq!(counters.loss().queue_dropped, 5);
+    }
+
+    /// The bound is on memory, so a wide record uses more of it.
+    #[test]
+    fn the_queue_bound_counts_bytes_and_not_records() {
+        let (tx, _rx) = durable_queue(100_000, Arc::new(Counters::default()));
+        let narrow = (0..1000)
+            .take_while(|_| tx.offer(record(416)) == Offer::Queued)
+            .count();
+        let (tx, _rx) = durable_queue(100_000, Arc::new(Counters::default()));
+        let wide = (0..1000)
+            .take_while(|_| tx.offer(record(16_000)) == Offer::Queued)
+            .count();
+        assert_eq!((narrow, wide), (105, 6));
+    }
+
+    #[test]
+    fn a_dead_writer_is_reported_as_closed_and_not_as_a_drop() {
+        let counters = Arc::new(Counters::default());
+        let (tx, rx) = durable_queue(1 << 20, counters.clone());
+        drop(rx);
+        assert_eq!(tx.offer(record(416)), Offer::Closed);
+        assert_eq!(counters.loss().queue_dropped, 0);
     }
 
     #[test]

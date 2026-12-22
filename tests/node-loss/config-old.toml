@@ -1,0 +1,12 @@
+# Node config of the loss test (deployed binary, csid 0.9.1). It does not know
+# `session_textfile_dir`, and refuses unknown keys.
+[node]
+spool = "/var/tmp/csid-loss/spool"
+status_path = "/var/tmp/csid-loss/status-old.json"
+min_free_gb = 5
+
+[driver]
+vendor_oui = 0x001735
+csi_event_subcmd = 0x24
+attr_csi_hdr = 0x4d
+attr_csi_data = 0x4e

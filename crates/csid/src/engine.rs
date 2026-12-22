@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! [RX thread]  pinned, SCHED_RR — recv + stamp + hand off, nothing else
-//!     ├─ unbounded channel ─→ [durable thread] → capture.raw (lossless)
+//!     ├─ byte-bounded queue ─→ [durable thread] → capture.raw (drops counted)
 //!     │                                            │ (capture.segment_duration)
 //!     │                                            └─→ [sealer thread] → sidecar + .csiq
 //!     └─ bounded channel   ─→ [live thread]    → CSIQ datagrams (best-effort)
@@ -298,6 +298,7 @@ pub fn run_session(
         capture_bytes: 0,
         live_sent: 0,
         live_dropped: 0,
+        loss: None,
         ble: cfg.ble.enabled.then(crate::status::BleStatus::default),
     };
     if let Some(w) = &status_writer {
@@ -478,14 +479,20 @@ pub fn run_session(
     let session_uid = util::now_unix();
 
     // -- channels ----------------------------------------------------------
-    // Durable: unbounded (lossless). Live: bounded (best-effort).
+    // Durable: bounded in bytes, deep enough for a stalled card, every drop
+    // counted. Live: bounded in records (best-effort).
     //
     // `capture.persist = false` runs with no durable side at all — see the field
     // docs for why that exists. The channel is still created (an unused pair
     // costs nothing) but the SENDER is dropped, so the RX thread has nothing to
     // hand records to and no receiver to outlive.
     let persist = cfg.capture.persist;
-    let (durable_tx, durable_rx) = mpsc::channel::<Arc<RawCsiMessage>>();
+    let queue_limit = if persist {
+        u64::from(cfg.capture.max_queue_mb) * 1024 * 1024
+    } else {
+        0
+    };
+    let (durable_tx, durable_rx) = crate::sinks::durable_queue(queue_limit, counters.clone());
     let durable_tx = if persist { Some(durable_tx) } else { None };
     // The live thread also feeds the burst writer (`[burst]`), which needs parsed records even when
     // nothing is streamed, so the channel is fed when either consumer is on.
@@ -695,7 +702,16 @@ pub fn run_session(
         .spawn(move || {
             apply_realtime_scheduling();
             let mut source = source;
+            // The kernel's drop counter costs a syscall, so it is read once a
+            // second and once more on the way out, not once a record.
+            const SOURCE_STATS_EVERY: Duration = Duration::from_secs(1);
+            rx_counters.set_source_stats(source.stats());
+            let mut last_stats = Instant::now();
             while !rx_stop.load(Ordering::Relaxed) {
+                if last_stats.elapsed() >= SOURCE_STATS_EVERY {
+                    rx_counters.set_source_stats(source.stats());
+                    last_stats = Instant::now();
+                }
                 match source.recv() {
                     Ok(Some(msg)) => {
                         let msg = Arc::new(msg);
@@ -720,10 +736,13 @@ pub fn run_session(
                         if crate::sinks::payload_is_empty(&msg.csi) {
                             rx_counters.empty_records.fetch_add(1, Ordering::Relaxed);
                         }
-                        // Durable first, and it must never be skipped — when
-                        // there is one.
+                        // Durable first — when there is one. A full queue
+                        // drops and counts; it never makes this thread wait,
+                        // because a wait here moves the loss into the kernel
+                        // buffer. The supervisor reports it: this is a realtime
+                        // thread and must not write a log line per record.
                         if let Some(tx) = &durable_tx {
-                            if tx.send(msg.clone()).is_err() {
+                            if tx.offer(msg.clone()) == crate::sinks::Offer::Closed {
                                 tracing::error!("durable writer went away; stopping capture");
                                 break;
                             }
@@ -742,6 +761,7 @@ pub fn run_session(
                     }
                 }
             }
+            rx_counters.set_source_stats(source.stats());
             // Dropping the senders ends both consumer threads.
         })
         .context("spawning netlink RX thread")?;
@@ -782,6 +802,7 @@ pub fn run_session(
     let mut last_log = Instant::now();
     let mut last_records: u64 = 0;
     let mut last_ble: u64 = 0;
+    let mut last_lost: u64 = 0;
 
     // The status file ticks ten times faster than the journal heartbeat. It is
     // read by a human watching a room, and ten seconds is long enough to walk
@@ -854,6 +875,7 @@ pub fn run_session(
                 status_snap.capture_bytes = bytes;
                 status_snap.live_sent = sent;
                 status_snap.live_dropped = dropped;
+                status_snap.loss = Some(counters.loss());
                 status_snap.uptime_s = started.elapsed().as_secs();
                 if let Some(b) = status_snap.ble.as_mut() {
                     let obs = ble_counters.observations.load(Ordering::Relaxed);
@@ -892,12 +914,28 @@ pub fn run_session(
                 last_ble = obs;
                 (obs, hz)
             });
+            let loss = counters.loss();
+            if loss.total() > last_lost {
+                tracing::warn!(
+                    lost = loss.total() - last_lost,
+                    socket_overflows = loss.socket_overflows,
+                    socket_lost = loss.socket_lost,
+                    queue_dropped = loss.queue_dropped,
+                    queue_peak_bytes = loss.queue_peak_bytes,
+                    run_id = %heartbeat_run_id,
+                    session_id = %session_id,
+                    "CSI records lost on this node since the last heartbeat"
+                );
+                last_lost = loss.total();
+            }
             tracing::info!(
                 records,
                 bytes,
                 rate_hz,
                 live_sent = sent,
                 live_dropped = dropped,
+                lost = loss.total(),
+                queue_peak_bytes = loss.queue_peak_bytes,
                 ble_observations = ble_now.map(|(o, _)| o),
                 ble_rate_hz = ble_now.map(|(_, h)| h),
                 run_id = %heartbeat_run_id,
@@ -1142,6 +1180,7 @@ pub fn run_session(
         ?status,
         records = summary.records,
         empty_records = summary.empty_records,
+        lost = summary.loss.map_or(0, |l| l.total()),
         bytes = summary.capture_bytes,
         "session closed"
     );
@@ -1573,6 +1612,7 @@ fn base_summary(counters: &Counters) -> SummaryMeta {
         empty_records: counters.empty(),
         mean_rate_hz: 0.0,
         live_dropped: dropped,
+        loss: Some(counters.loss()),
         tone_counts: Vec::new(),
         inject: None,
         link_traffic: None,
