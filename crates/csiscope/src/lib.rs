@@ -30,11 +30,11 @@
 //! every client watching it. Only the waterfall is genuinely per-client,
 //! because each client holds its own cursor into the ring.
 
+pub mod airtime;
 pub mod analyze;
 pub mod bandplan;
-pub mod capture;
-pub mod airtime;
 pub mod blefile;
+pub mod capture;
 pub mod class;
 pub mod console;
 pub mod dsp;

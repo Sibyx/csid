@@ -77,12 +77,12 @@ pub fn parse(text: &str) -> Option<Minute> {
             "csid_airtime_frames{rate=\"unknown\"}" => m.unknown_frames = v as u64,
             _ => {
                 for (s, source) in ["injector", "other"].iter().enumerate() {
-                    for ant in 0..2 {
+                    for (ant, median) in m.rssi_dbm[s].iter_mut().enumerate() {
                         let want = format!(
                             "csid_frame_rssi_db{{source=\"{source}\",antenna=\"{ant}\",stat=\"median\"}}"
                         );
                         if key == want {
-                            m.rssi_dbm[s][ant] = Some(v as f32);
+                            *median = Some(v as f32);
                         }
                     }
                 }
@@ -111,7 +111,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn stale(&self) -> bool {
-        self.age_s.map_or(true, |a| a > STALE_AFTER_S)
+        self.age_s.is_none_or(|a| a > STALE_AFTER_S)
     }
 }
 
@@ -149,10 +149,7 @@ impl Airtime {
         Snapshot {
             minutes: s.minutes.iter().copied().collect(),
             available: s.seen && !s.minutes.is_empty(),
-            age_s: s
-                .minutes
-                .back()
-                .map(|m| now.saturating_sub(m.start_s + 60)),
+            age_s: s.minutes.back().map(|m| now.saturating_sub(m.start_s + 60)),
         }
     }
 }

@@ -896,7 +896,13 @@ pub fn scan_sighting(dump: &str, ssid: &str, freq_mhz: u32) -> ScanSighting {
 /// metadata through the node's Alloy journal job.
 fn log_association_failure(iface: &str, ssid: &str, freq_mhz: u32, log: &PathBuf, why: &str) {
     let supplicant = fs::read_to_string(log).unwrap_or_default();
-    let supplicant: String = supplicant.lines().collect::<Vec<_>>().join(" | ").chars().take(8000).collect();
+    let supplicant: String = supplicant
+        .lines()
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .take(8000)
+        .collect();
     let dump = util::run_opt("iw", &["dev", iface, "scan", "dump"]).unwrap_or_default();
     let sighting = scan_sighting(&dump, ssid, freq_mhz);
     let initiates = radio::phy_index(iface)
@@ -1371,7 +1377,10 @@ BSS 00:11:22:33:44:66(on wlp1s0)\n\
         assert!(!s.seen);
         assert_eq!(s.signal_dbm, None);
         assert_eq!(s.bss_on_freq, 2);
-        assert_eq!(scan_sighting("", "monad-link", 5745), ScanSighting::default());
+        assert_eq!(
+            scan_sighting("", "monad-link", 5745),
+            ScanSighting::default()
+        );
     }
 
     /// The listing is the one monad02 printed on 2026-12-02 after the scan

@@ -1557,10 +1557,7 @@ fn surround_info(
 /// Channel occupancy per minute (`airtime.rs`), as header fields plus three
 /// slow arrays: `oc_t` (minutes before the newest minute), `oc_inj` and
 /// `oc_other` (percent of the minute on air).
-fn occupancy_info(
-    hub: &Hub,
-    section: &mut crate::frame::F32Section,
-) -> crate::wire::OccupancyInfo {
+fn occupancy_info(hub: &Hub, section: &mut crate::frame::F32Section) -> crate::wire::OccupancyInfo {
     let s = hub.airtime.snapshot();
     let last_s = s.minutes.last().map_or(0, |m| m.start_s);
     let pct = |seconds: f32| seconds / 60.0 * 100.0;

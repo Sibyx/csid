@@ -1768,7 +1768,11 @@ mod tests {
         assert_eq!(h[0], 2);
         assert_eq!(h[HIST_BINS - 1], 1);
         assert_eq!(stats.take().devices, 5);
-        assert_eq!(stats.histogram(), [0; HIST_BINS], "take starts a new interval");
+        assert_eq!(
+            stats.histogram(),
+            [0; HIST_BINS],
+            "take starts a new interval"
+        );
     }
 
     #[test]

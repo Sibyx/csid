@@ -55,8 +55,11 @@ pub struct Reading {
     pub mgmt_tx_failed: Option<f64>,
 }
 
-/// One sample line: metric name, labels, value.
-fn sample(line: &str) -> Option<(&str, Vec<(&str, &str)>, f64)> {
+/// Metric name, labels, value.
+type Sample<'a> = (&'a str, Vec<(&'a str, &'a str)>, f64);
+
+/// One sample line.
+fn sample(line: &str) -> Option<Sample<'_>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -227,7 +230,10 @@ monad_node_vcgencmd_ok 1
         let r = parse(MONAD04).unwrap();
         assert_eq!(r.monitor_if.as_deref(), Some("wlp1s0mon0"));
         assert_eq!(r.driver.as_deref(), Some("iwlwifi"));
-        assert_eq!(r.firmware.as_deref(), Some("78.3bfdc55f.0 ty-a0-gf-a0-78.uc"));
+        assert_eq!(
+            r.firmware.as_deref(),
+            Some("78.3bfdc55f.0 ty-a0-gf-a0-78.uc")
+        );
         assert_eq!(r.kernel_module.as_deref(), Some("6.8.0-1064-raspi"));
         assert_eq!(r.temp_c, Some(44.0));
         // The monitor radio's tuning, not the management radio's channel 52.

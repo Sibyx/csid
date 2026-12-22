@@ -447,8 +447,8 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("csid-linkrate-{tag}-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("csid-linkrate-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Scratch(dir)
@@ -483,10 +483,7 @@ mod tests {
                     last tx rate=0x15400 HE 80MHz MCS 0 NSS 1\n";
         let rs = parse_rs_data(text);
         assert_eq!(rs.fixed_rate, Some(0x15400));
-        assert_eq!(
-            rs.last_tx.as_deref(),
-            Some("0x15400 HE 80MHz MCS 0 NSS 1")
-        );
+        assert_eq!(rs.last_tx.as_deref(), Some("0x15400 HE 80MHz MCS 0 NSS 1"));
         assert_eq!(parse_rs_data("garbage\n"), RsData::default());
     }
 
@@ -497,10 +494,12 @@ mod tests {
         assert_eq!(rate_word(0), "0x0\n");
     }
 
+    // The driver names a station directory by its MAC, and Windows allows no `:` in a file name.
+    #[cfg(not(windows))]
     #[test]
     fn the_peer_file_is_found_in_the_station_or_a_link_directory() {
         let tmp = Scratch::new("find");
-        let direct =tmp.path().join("aa:00:00:00:00:01");
+        let direct = tmp.path().join("aa:00:00:00:00:01");
         fs::create_dir_all(&direct).unwrap();
         fs::write(direct.join("rs_data"), "").unwrap();
         let linked = tmp.path().join("aa:00:00:00:00:02").join("link-0");
@@ -517,6 +516,8 @@ mod tests {
         assert_eq!(peer_file(tmp.path(), "aa:00:00:00:00:03", "rs_data"), None);
     }
 
+    // The driver names a station directory by its MAC, and Windows allows no `:` in a file name.
+    #[cfg(not(windows))]
     #[test]
     fn a_poll_fixes_each_association_once_and_logs_every_peer() {
         let tmp = Scratch::new("fix");
@@ -533,18 +534,48 @@ mod tests {
         let mut state = State::default();
         let fixed = Some(0x15400);
 
-        poll(&[st(mac, 5, "a", "b")], Some(tmp.path()), fixed, &mut out, &mut state, 100);
-        assert_eq!(fs::read_to_string(dir.join("fixed_rate")).unwrap(), "0x15400\n");
+        poll(
+            &[st(mac, 5, "a", "b")],
+            Some(tmp.path()),
+            fixed,
+            &mut out,
+            &mut state,
+            100,
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("fixed_rate")).unwrap(),
+            "0x15400\n"
+        );
         // Still associated: no second write.
         fs::write(dir.join("fixed_rate"), "").unwrap();
-        poll(&[st(mac, 15, "a", "b")], Some(tmp.path()), fixed, &mut out, &mut state, 110);
+        poll(
+            &[st(mac, 15, "a", "b")],
+            Some(tmp.path()),
+            fixed,
+            &mut out,
+            &mut state,
+            110,
+        );
         assert_eq!(fs::read_to_string(dir.join("fixed_rate")).unwrap(), "");
         // It left and came back between two polls: fixed again.
-        poll(&[st(mac, 3, "c", "b")], Some(tmp.path()), fixed, &mut out, &mut state, 120);
-        assert_eq!(fs::read_to_string(dir.join("fixed_rate")).unwrap(), "0x15400\n");
+        poll(
+            &[st(mac, 3, "c", "b")],
+            Some(tmp.path()),
+            fixed,
+            &mut out,
+            &mut state,
+            120,
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("fixed_rate")).unwrap(),
+            "0x15400\n"
+        );
 
         let s = state.finish();
-        assert_eq!((s.fixed_rate_writes, s.fixed_rate_errors, s.lines), (2, 0, 3));
+        assert_eq!(
+            (s.fixed_rate_writes, s.fixed_rate_errors, s.lines),
+            (2, 0, 3)
+        );
         assert_eq!(s.peers.len(), 1);
         assert_eq!(s.peers[0].polls, 3);
         assert_eq!(s.peers[0].tx_bitrates.get("a"), Some(&2));
@@ -574,10 +605,15 @@ mod tests {
             100,
         );
         let s = state.finish();
-        assert_eq!((s.fixed_rate_writes, s.fixed_rate_errors, s.lines), (0, 1, 1));
+        assert_eq!(
+            (s.fixed_rate_writes, s.fixed_rate_errors, s.lines),
+            (0, 1, 1)
+        );
         assert!(s.fixed_rate_last_error.is_some());
     }
 
+    // The driver names a station directory by its MAC, and Windows allows no `:` in a file name.
+    #[cfg(not(windows))]
     #[test]
     fn without_a_fixed_rate_nothing_is_written_to_the_driver() {
         let tmp = Scratch::new("none");
@@ -587,7 +623,14 @@ mod tests {
         fs::write(dir.join("fixed_rate"), "").unwrap();
         let mut out: Vec<u8> = Vec::new();
         let mut state = State::default();
-        poll(&[st(mac, 5, "a", "b")], Some(tmp.path()), None, &mut out, &mut state, 100);
+        poll(
+            &[st(mac, 5, "a", "b")],
+            Some(tmp.path()),
+            None,
+            &mut out,
+            &mut state,
+            100,
+        );
         assert_eq!(fs::read_to_string(dir.join("fixed_rate")).unwrap(), "");
         assert_eq!(state.finish().fixed_rate_writes, 0);
     }
