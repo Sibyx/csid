@@ -6,7 +6,9 @@
 //! matrix is just another (large) TLV.
 
 use crate::error::{CsiqError, Result};
-use crate::record::{Bandwidth, BwAntsel, CsiRecord, Modulation, NodeState, PhyLabel, Width};
+use crate::record::{
+    Bandwidth, BwAntsel, CsiRecord, Modulation, NodeState, PhyLabel, Radio, ToneGrid, Width,
+};
 
 // -- TLV type codes -----------------------------------------------------------
 // 0x00        reserved / padding
@@ -135,6 +137,17 @@ pub const T_NODE_LOAD_M: u8 = 0x43;
 /// it would assert precision the sensor does not report.
 pub const T_NODE_NIC_TEMP_C: u8 = 0x44;
 
+// -- 0x50..0x5F: records of other radio families ------------------------------
+
+/// `u8` — the radio family, see [`Radio`]. Absent means Intel.
+///
+/// A record with this field carries no `FTM`, no `RNF` and no `SEQ`. A reader
+/// from before this code then rejects the record for its missing `FTM`. That is
+/// intended: it would read another clock as the 320 MHz counter.
+pub const T_RADIO: u8 = 0x50;
+/// `u32` spacing in Hz, then `i16[ntone]` — the subcarrier of each tone.
+pub const T_TONE_INDEX: u8 = 0x51;
+
 // -- little cursor over a byte slice ------------------------------------------
 
 struct Buf<'a> {
@@ -193,10 +206,17 @@ fn bytes_to_i16s(b: &[u8]) -> Result<Vec<i16>> {
 /// Serialize a [`CsiRecord`] to its TLV payload (no framing).
 pub fn encode_payload(r: &CsiRecord) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + r.iq.len() * 2);
-    put_tlv(&mut out, T_FTM, &r.ftm.to_le_bytes());
+    let intel = r.radio.is_intel();
+    if intel {
+        put_tlv(&mut out, T_FTM, &r.ftm.to_le_bytes());
+    } else {
+        put_tlv(&mut out, T_RADIO, &[r.radio.to_code()]);
+    }
     put_tlv(&mut out, T_US, &r.us.to_le_bytes());
     put_tlv(&mut out, T_UNIX_TS_NS, &r.unix_ts_ns.to_le_bytes());
-    put_tlv(&mut out, T_RNF, &r.rnf.to_le_bytes());
+    if intel {
+        put_tlv(&mut out, T_RNF, &r.rnf.to_le_bytes());
+    }
     if let Some(p) = r.phy {
         let mod_code = match p.modulation {
             Modulation::Cck => 0,
@@ -240,7 +260,14 @@ pub fn encode_payload(r: &CsiRecord) -> Vec<u8> {
     if let Some(v) = r.node.nic_temp_c {
         put_tlv(&mut out, T_NODE_NIC_TEMP_C, &v.to_le_bytes());
     }
-    put_tlv(&mut out, T_SEQ, &[r.seq]);
+    if intel {
+        put_tlv(&mut out, T_SEQ, &[r.seq]);
+    }
+    if let Some(t) = &r.tones {
+        let mut v = t.spacing_hz.to_le_bytes().to_vec();
+        v.extend_from_slice(&i16s_to_bytes(&t.index));
+        put_tlv(&mut out, T_TONE_INDEX, &v);
+    }
     put_tlv(&mut out, T_NRX, &[r.nrx]);
     put_tlv(&mut out, T_NTX, &[r.ntx]);
     put_tlv(&mut out, T_NTONE, &r.ntone.to_le_bytes());
@@ -256,6 +283,8 @@ pub fn encode_payload(r: &CsiRecord) -> Vec<u8> {
 pub fn decode_payload(payload: &[u8]) -> Result<CsiRecord> {
     let mut buf = Buf::new(payload);
     // Defaults; required fields are validated at the end.
+    let mut radio = Radio::Intel;
+    let mut tones = None;
     let mut ftm = None;
     let mut us = 0u32;
     let mut unix_ts_ns = 0u64;
@@ -388,13 +417,37 @@ pub fn decode_payload(payload: &[u8]) -> Result<CsiRecord> {
                         .map_err(|_| CsiqError::Malformed("node nic temp len"))?,
                 ))
             }
+            T_RADIO => {
+                radio = Radio::from_code(*val.first().ok_or(CsiqError::Malformed("radio len"))?)
+            }
+            T_TONE_INDEX => {
+                let (hz, index) = val
+                    .split_first_chunk::<4>()
+                    .ok_or(CsiqError::Malformed("tone index len"))?;
+                tones = Some(ToneGrid {
+                    spacing_hz: u32::from_le_bytes(*hz),
+                    index: bytes_to_i16s(index)?,
+                })
+            }
             T_CSI_MATRIX => iq = bytes_to_i16s(val)?,
             _ => { /* unknown type: skip (forward compatibility) */ }
         }
     }
 
+    if let (Some(t), Some(n)) = (&tones, ntone) {
+        if t.index.len() != usize::from(n) {
+            return Err(CsiqError::Malformed("tone index does not match ntone"));
+        }
+    }
+    let ftm = match radio {
+        Radio::Intel => ftm.ok_or(CsiqError::Malformed("missing ftm"))?,
+        _ => 0,
+    };
+
     Ok(CsiRecord {
-        ftm: ftm.ok_or(CsiqError::Malformed("missing ftm"))?,
+        radio,
+        tones,
+        ftm,
         us,
         unix_ts_ns,
         rnf,

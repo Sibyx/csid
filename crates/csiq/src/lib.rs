@@ -16,7 +16,8 @@
 //! - [`raw`] — parse the lossless driver-native `capture.raw` into records.
 //!
 //! All three share [`tlv`], so a field is defined exactly once. [`foreign`]
-//! reads the record files of other Intel CSI tools into the same record.
+//! reads the record files of other Intel CSI tools into the same record, and
+//! [`mediatek`] those of MediaTek radios.
 //!
 //! ## Timing rule
 //!
@@ -29,13 +30,16 @@ pub mod container;
 pub mod error;
 pub mod foreign;
 pub mod live;
+pub mod mediatek;
 pub mod raw;
 pub mod record;
 pub mod tlv;
 
 pub use container::{Reader, Writer};
 pub use error::{CsiqError, Result};
-pub use record::{CsiRecord, Modulation, PhyLabel, SensingLabel, Width, RSSI_NO_MEASUREMENT};
+pub use record::{
+    CsiRecord, Modulation, PhyLabel, Radio, SensingLabel, ToneGrid, Width, RSSI_NO_MEASUREMENT,
+};
 
 /// File magic at the start of every `.csiq` container.
 pub const MAGIC: [u8; 4] = *b"CSIQ";
@@ -94,6 +98,8 @@ mod tests {
             .map(|x| (x % 97 - 48) as i16)
             .collect();
         CsiRecord {
+            radio: Radio::Intel,
+            tones: None,
             ftm: 4_000_000_000,
             us: 123_456,
             unix_ts_ns: 1_700_000_000_000_000_000,

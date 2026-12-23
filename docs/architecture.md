@@ -80,6 +80,12 @@ and in a journal warning at the next heartbeat.
 | Durable queue | `capture.max_queue_mb`, 256 MiB | The card does not accept writes | `queue_dropped`, with `queue_peak_bytes` for how close it came |
 | `BufWriter` | 1 MiB | It blocks the durable thread, and the queue above absorbs it | not a loss point |
 
+Time transfer and the frame census each read their own packet socket (4 MiB
+requested, forced in the same way). They do not touch the CSI path, but a stall
+costs them frames too. A packet socket returns no error when it is full. Its drop
+counter goes to `socket_lost` in `summary.timesync` and `summary.census`, and to a
+journal warning. Up to 0.10.0 that loss was not recorded.
+
 Up to 0.10.0 the first two rows were different. The socket was sized with
 `SO_RCVBUF`, which `net.core.rmem_max` capped at 212,992 bytes on the fleet, and
 the first `ENOBUFS` ended the session. The queue had no bound, so a stalled card

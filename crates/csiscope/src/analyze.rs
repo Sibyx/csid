@@ -1627,7 +1627,7 @@ fn frame_labels(all: &[Sample]) -> crate::wire::FrameLabels {
     let mut setups: Vec<u16> = Vec::new();
     for smp in all {
         let r = &smp.rec;
-        if r.mono_us.is_none() {
+        if r.is_own_transmission() {
             out.loopback += 1;
         }
         if let Some(b) = r.bw_antsel {
@@ -1700,6 +1700,8 @@ mod tests {
                 bw_antsel: None,
                 mono_us: None,
                 vendor_hdr: None,
+                radio: Default::default(),
+                tones: None,
                 sensing: None,
                 node: Default::default(),
                 seq: 0,

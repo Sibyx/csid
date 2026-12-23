@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use csid::commands;
@@ -208,16 +208,16 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Convert a VesperCSI or FeitCSI record file to a `.csiq`.
+    /// Convert the record file of another CSI tool to a `.csiq`.
     Import {
         input: PathBuf,
-        /// `vespercsi` or `feitcsi`.
+        /// `vespercsi`, `feitcsi`, `msense-csi` or `router-csi-toolkit`.
         #[arg(long, value_parser = parse_tool)]
-        tool: csiq::foreign::Tool,
-        /// Width of the monitor interface, as `iw` spells it. The file does not
-        /// carry it.
+        tool: ImportTool,
+        /// Channel width of the receiver, as `iw` spells it. The two Intel tools
+        /// need it, because their files do not carry it.
         #[arg(long, value_parser = parse_width)]
-        width: csiq::Width,
+        width: Option<csiq::Width>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -560,8 +560,17 @@ fn main() {
     }
 }
 
-fn parse_tool(s: &str) -> Result<csiq::foreign::Tool, String> {
-    csiq::foreign::Tool::from_name(s).ok_or_else(|| "expected vespercsi or feitcsi".into())
+#[derive(Clone, Copy)]
+enum ImportTool {
+    Intel(csiq::foreign::Tool),
+    MediaTek(csiq::mediatek::Tool),
+}
+
+fn parse_tool(s: &str) -> Result<ImportTool, String> {
+    csiq::foreign::Tool::from_name(s)
+        .map(ImportTool::Intel)
+        .or_else(|| csiq::mediatek::Tool::from_name(s).map(ImportTool::MediaTek))
+        .ok_or_else(|| "expected vespercsi, feitcsi, msense-csi or router-csi-toolkit".into())
 }
 
 fn parse_width(s: &str) -> Result<csiq::Width, String> {
@@ -700,8 +709,25 @@ fn dispatch(cli: &Cli) -> Result<()> {
             width,
             out,
         } => {
-            let n = csid::export::import_tool(input, out, *tool, *width)?;
-            println!("wrote {} ({n} records)", out.display());
+            match *tool {
+                ImportTool::Intel(tool) => {
+                    let width = width.context("this tool needs --width")?;
+                    let n = csid::export::import_tool(input, out, tool, width)?;
+                    println!("wrote {} ({n} records)", out.display());
+                }
+                ImportTool::MediaTek(tool) => {
+                    let c = csid::export::import_mediatek(input, out, tool, *width)?;
+                    println!(
+                        "wrote {} ({} packets from {} chain records, {} incomplete packets \
+                         left out, {} chain records lost before the file)",
+                        out.display(),
+                        c.packets,
+                        c.chains,
+                        c.incomplete,
+                        c.missing
+                    );
+                }
+            }
             Ok(())
         }
         Command::Stream { socket, limit } => commands::stream_cmd(socket, *limit),

@@ -130,6 +130,13 @@ pub struct FastRecord {
     /// peer_tx_unix_ns)`, or `None`. The Python layer rebuilds `SensingLabel`.
     #[pyo3(get)]
     sensing: Option<(u8, u16, u64, i32, u64)>,
+    /// The `RADIO` (0x50) code, 0 for Intel.
+    #[pyo3(get)]
+    radio: u8,
+    #[pyo3(get)]
+    tone_spacing_hz: Option<u32>,
+    #[pyo3(get)]
+    tone_index: Option<Vec<i16>>,
 }
 
 #[pymethods]
@@ -200,6 +207,9 @@ impl FastRecord {
             node.push(("nic_temp_c".into(), v as i64));
         }
         Self {
+            radio: r.radio.to_code(),
+            tone_spacing_hz: r.tones.as_ref().map(|t| t.spacing_hz),
+            tone_index: r.tones.map(|t| t.index),
             ftm: r.ftm,
             us: r.us,
             unix_ts_ns: r.unix_ts_ns,

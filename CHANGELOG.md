@@ -16,6 +16,14 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
+A minor release: csid counts what it loses. New sidecar fields with serde defaults
+(`summary.loss`, and `socket_lost` and `socket_buffer_bytes` in `summary.timesync`
+and `summary.census`), new profile keys (`capture.max_queue_mb`,
+`inject.seq_in_mac`), new commands (`csid retention`, `csid import`) and two new
+CSIQ type codes. No existing field changes its meaning.
+
 ### Added
 
 - A station that does not associate now logs one structured `station
@@ -31,24 +39,49 @@ own changelog in `python/README.md`.
   overflow episodes, the messages the kernel dropped, and the peak and bound of
   the durable queue. A heartbeat that finds new losses logs a warning. A segment's
   own sidecar leaves the block out, because the counters belong to the session.
+- `socket_lost` and `socket_buffer_bytes` in `summary.timesync` and
+  `summary.census`: frames the kernel dropped because the packet socket was full. A
+  packet socket gives no error for that, so nothing showed it. In a 90 s stall on
+  2026-12-22 the time-transfer log missed more than half of its frames. New losses
+  also log a warning. On a transmitting node the count includes looped-back own
+  frames. Tested on loopback, not yet on a radio.
 - `capture.max_queue_mb` (default 256): the memory bound of the durable queue.
 - `inject.seq_in_mac` (default off) and `csid retention`: number the frames in
-  their source address and count which of them became a CSI record. Tested on
-  synthetic captures only, not yet on a radio.
+  their source address and count which of them became a CSI record. On 2026-12-22
+  between monad09 and monad08: 99.22 % at 250 frames/s, 99.01 % at 1,000 frames/s.
+- `kernel/`: a prototype of a common nl80211 interface for CSI, with a test in a
+  virtual machine. csid does not use it.
 - `csid import` and `csiq::foreign`: read a VesperCSI or FeitCSI record file into
   the common CSI record. `docs/record-profile.md` defines that record across
   tools. Tested on synthetic files in the documented layout, not yet on a file
   that either tool wrote.
+- MediaTek captures: `csid import --tool msense-csi` (the monad-sense router tool)
+  and `--tool router-csi-toolkit`. Two CSIQ fields carry what the Intel records do
+  not have: `RADIO` (`0x50`) names the radio family and its clock, `TONE_INDEX`
+  (`0x51`) names the subcarriers. Intel captures keep the same bytes. A csiq reader
+  from before this change rejects a MediaTek record, because it has no `FTM`. Tested
+  on one public GL-MT6000 capture (7,609 packets), not yet on our own router.
 
 ### Fixed
 
+- A raw record with fewer samples than its header says is skipped and counted, and
+  the export logs a warning. Before, it became a record with a wrong shape. A
+  record with a malformed header no longer ends the read of the whole file.
 - The CSI socket's receive buffer is requested with `SO_RCVBUFFORCE` and read
   back. The plain `SO_RCVBUF` was capped at `net.core.rmem_max`, so the kernel cut
   the 8 MiB request to 212,992 on a fleet node. A capped buffer now logs a warning.
+  The packet sockets of time transfer and the frame census had the same fault with
+  their 4 MiB request, and the same fix.
 - A full CSI socket (`ENOBUFS`) no longer ends the session. It is counted and the
   capture continues.
 - The durable queue is bounded in bytes. A card that stopped accepting writes
   could fill the node's memory; now new records are dropped and counted.
+
+### Not measured
+
+- The deployed form of this release. An earlier build of it ran on monad08 and
+  monad09 on 2026-12-22 (`tests/node-loss/README.md`), without the packet-socket
+  counters.
 
 ## [0.10.0] - 2026-12-11
 

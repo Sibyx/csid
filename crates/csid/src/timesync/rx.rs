@@ -107,6 +107,20 @@ mod imp {
             "time transfer running"
         );
 
+        counters
+            .socket_buffer_bytes
+            .store(sock.buffer_bytes, Ordering::Relaxed);
+        let note_lost = |sock: &RxSocket| {
+            let lost = counters.note_socket_lost(sock.dropped());
+            if lost > 0 {
+                tracing::warn!(
+                    lost,
+                    total = counters.socket_lost.load(Ordering::Relaxed),
+                    "the time-transfer socket was full; the kernel dropped frames"
+                );
+            }
+        };
+
         let mut buf = vec![0u8; FRAME_BUF];
         let mut last_log = Instant::now();
         let mut last_rows: u64 = 0;
@@ -145,6 +159,7 @@ mod imp {
             }
 
             if last_log.elapsed() >= Duration::from_secs(30) {
+                note_lost(&sock);
                 let (rows, _) = counters.snapshot();
                 let window = last_log.elapsed().as_secs_f64();
                 tracing::info!(
@@ -160,6 +175,7 @@ mod imp {
             }
         }
 
+        note_lost(&sock);
         if let Err(e) = log.finish() {
             tracing::error!(error = %e, "closing the time-transfer log failed");
         }

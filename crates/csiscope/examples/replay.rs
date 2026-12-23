@@ -154,13 +154,20 @@ fn main() -> Result<()> {
         bail!("{} holds no records", cli.path.display());
     }
 
-    // Recorded gaps, unwrapped across the FTM counter's ~13.4 s wrap.
+    // Recorded gaps on the radio's own counter, unwrapped across its wrap (~13.4 s
+    // for FTM). One file holds one radio family, so one unwrapper is enough.
     let mut unwrapper = csiq::FtmUnwrapper::new();
-    let ticks: Vec<u64> = records.iter().map(|r| unwrapper.push(r.ftm)).collect();
-    let gaps: Vec<Duration> = ticks
+    let seconds: Vec<f64> = records
+        .iter()
+        .map(|r| {
+            let (clock, hz) = r.radio_clock().unwrap_or((0, 1));
+            unwrapper.push(clock) as f64 / hz as f64
+        })
+        .collect();
+    let gaps: Vec<Duration> = seconds
         .windows(2)
         .map(|w| {
-            let s = csiq::ftm_to_seconds(w[1].saturating_sub(w[0])) / cli.speed.max(1e-6);
+            let s = (w[1] - w[0]) / cli.speed.max(1e-6);
             // A negative or absurd gap means the counter did something the
             // unwrapper could not follow; pass it through as immediate rather
             // than sleeping for a day.

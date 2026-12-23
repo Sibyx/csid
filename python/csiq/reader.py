@@ -84,6 +84,14 @@ T_NODE_LOAD_M = 0x43
 # different sensors in different units — the SoC under the cooler, and the
 # AX210 under the HAT.
 T_NODE_NIC_TEMP_C = 0x44
+#: Radio family (u8). Absent means Intel. A record with it carries no ``FTM``.
+T_RADIO = 0x50
+#: u32 spacing in Hz, then ``i16[ntone]``: the subcarrier of each tone.
+T_TONE_INDEX = 0x51
+
+_RADIO = {0: "intel", 1: "mediatek"}
+#: Rate of the radio's own 32-bit counter: ``ftm`` for Intel, ``us`` for MediaTek.
+_RADIO_CLOCK_HZ = {"intel": FTM_HZ, "mediatek": 1_000_000}
 
 _MODULATION = {
     0: "cck",
@@ -286,6 +294,24 @@ class CsiRecord:
     channel: int = 0
     width: str = "NOHT"
     iq: Sequence[int] = field(default_factory=list)
+    #: ``"intel"``, ``"mediatek"`` or ``"unknown(n)"``. It says which clock is
+    #: valid: ``ftm`` is 0 and means nothing for a radio other than Intel.
+    radio: str = "intel"
+    #: Subcarrier spacing in Hz and the index of each tone from the centre of the
+    #: measured band, ascending. ``None`` when the writer did not know them.
+    tone_spacing_hz: Optional[int] = None
+    tone_index: Optional[Sequence[int]] = None
+
+    @property
+    def radio_clock(self) -> Optional[tuple[int, int]]:
+        """The radio's own 32-bit counter and its rate in Hz.
+
+        ``None`` for a radio family whose clock this reader does not know.
+        """
+        hz = _RADIO_CLOCK_HZ.get(self.radio)
+        if hz is None:
+            return None
+        return (self.ftm if self.radio == "intel" else self.us), hz
 
     @property
     def mac(self) -> str:
@@ -327,8 +353,11 @@ class CsiRecord:
         1,743 own-injector records carried none, all 690 ambient records did.
 
         Do not read a missing value as zero, and do not read it as a broken clock.
+
+        Always ``False`` for another radio family: it has no ``MONO_US`` at all,
+        so the absence says nothing.
         """
-        return self.mono_us is None
+        return self.radio == "intel" and self.mono_us is None
 
     @property
     def bandwidth_mhz(self) -> Optional[int]:
@@ -359,7 +388,11 @@ class CsiRecord:
         would not fit) from 242 tones in 80 MHz (VHT80). ``None`` when the
         bandwidth is unknown, because a guess rescales every frequency axis
         downstream without saying so.
+
+        A recorded spacing (``TONE_INDEX``) wins over the derived one.
         """
+        if self.tone_spacing_hz is not None:
+            return self.tone_spacing_hz / 1000
         bw = self.bandwidth_mhz
         if bw is None or self.ntone <= 0:
             return None
@@ -538,13 +571,27 @@ def _decode_payload(payload: bytes) -> CsiRecord:
             if len(val) < 2:
                 raise MalformedField("bw_antsel value shorter than two bytes")
             rec.bw_antsel = BwAntsel(bandwidth_code=val[0], antenna_sel=val[1])
+        elif ty == T_RADIO:
+            if not val:
+                raise MalformedField("empty radio value")
+            rec.radio = _RADIO.get(val[0], f"unknown({val[0]})")
+        elif ty == T_TONE_INDEX:
+            if len(val) < 4 or len(val) % 2:
+                raise MalformedField("tone index value has a bad length")
+            (rec.tone_spacing_hz,) = struct.unpack_from("<I", val, 0)
+            rec.tone_index = list(struct.unpack(f"<{len(val) // 2 - 2}h", val[4:]))
         elif ty == T_CSI_MATRIX:
             rec.iq = _as_i16(val)
         # Unknown types are skipped: forward compatibility is part of the spec.
 
-    missing = {"ftm", "nrx", "ntx", "ntone"} - seen_required
+    required = {"nrx", "ntx", "ntone"} | ({"ftm"} if rec.radio == "intel" else set())
+    missing = required - seen_required
     if missing:
         raise MissingRequiredField(sorted(missing))
+    if rec.radio != "intel":
+        rec.ftm = 0
+    if rec.tone_index is not None and len(rec.tone_index) != rec.ntone:
+        raise MalformedField(f"{len(rec.tone_index)} tone indices for {rec.ntone} tones")
 
     # No 0x11 in this file — every file written before csid 0.2.0. The same
     # bits are in `rnf`, which the record already carries, so recover them
@@ -656,6 +703,10 @@ def _from_fast(rec: Any) -> CsiRecord:
         node=dict(rec.node),
         # An accelerator built before TLV 0x30 has no attribute: no label, not an error.
         sensing=SensingLabel(*s) if (s := getattr(rec, "sensing", None)) else None,
+        # One built before TLV 0x50 rejects such a record, so a record is Intel here.
+        radio=_RADIO.get(code := getattr(rec, "radio", 0), f"unknown({code})"),
+        tone_spacing_hz=getattr(rec, "tone_spacing_hz", None),
+        tone_index=getattr(rec, "tone_index", None),
     )
 
 
@@ -792,11 +843,23 @@ def _decode_rnf(rnf: int) -> Optional[PhyLabel]:
 
 
 def parse_raw_record(hdr: bytes, csi: bytes, width: str = "NOHT") -> CsiRecord:
-    """Parse one raw header + CSI payload into a :class:`CsiRecord`."""
+    """Parse one raw header + CSI payload into a :class:`CsiRecord`.
+
+    Raises :class:`MalformedField` for a payload shorter than the header says:
+    the driver can deliver a record without its tail. An empty payload is a known
+    kind of record and stays, and so does a longer one. Kept in lockstep with
+    ``raw::parse_record_opts``.
+    """
     if len(hdr) < _OFF_RNF + 4:
         raise TruncatedCapture("raw header shorter than base fields")
     nrx = hdr[_OFF_NRX]
     ntx = hdr[_OFF_NTX]
+    (ntone,) = struct.unpack_from("<H", hdr, _OFF_NTONE)
+    if len(csi) % 2:
+        raise MalformedField("odd CSI byte length")
+    shape = ntone * nrx * ntx * 4
+    if csi and len(csi) < shape:
+        raise MalformedField(f"CSI payload is {len(csi)} bytes, the header says {shape}")
     # The firmware reports RSSI as a positive magnitude (the convention Intel
     # uses for the __le32 RSSI fields in fw/api/stats.h); negate it so records
     # carry ordinary dBm. Zero is preserved as zero — it means "this chain
@@ -820,30 +883,57 @@ def parse_raw_record(hdr: bytes, csi: bytes, width: str = "NOHT") -> CsiRecord:
         seq=hdr[_OFF_SEQ],
         nrx=nrx,
         ntx=ntx,
-        ntone=struct.unpack_from("<H", hdr, _OFF_NTONE)[0],
+        ntone=ntone,
         rssi=[rssi_a, rssi_b][: min(nrx, 2)],
         src_mac=bytes(hdr[_OFF_SRC_MAC : _OFF_SRC_MAC + 6]),
         channel=channel,
         width=width,
-        iq=list(struct.unpack(f"<{len(csi) // 2}h", csi[: len(csi) // 2 * 2])),
+        iq=list(struct.unpack(f"<{len(csi) // 2}h", csi)),
     )
 
 
-def read_raw(path_or_file: str | bytes | os.PathLike[str] | BinaryIO, width: str = "NOHT") -> Iterator[CsiRecord]:
+class RawReader(Iterator[CsiRecord]):
+    """Iterator over a raw stream. :func:`read_raw` returns one.
+
+    A record that is malformed inside intact framing is left out and counted in
+    :attr:`skipped`: the next one is still readable. Broken framing raises.
+    """
+
+    def __init__(self, fh: BinaryIO, width: str) -> None:
+        self._fh = fh
+        self._width = width
+        #: Records left out so far. Final once the iteration has ended.
+        self.skipped = 0
+
+    def __next__(self) -> CsiRecord:
+        while True:
+            prefix = self._fh.read(4)
+            if len(prefix) < 4:
+                raise StopIteration
+            (msg_len,) = struct.unpack(">I", prefix)
+            body = _read_exactly(self._fh, msg_len)
+            try:
+                (hdr_len,) = struct.unpack_from(">I", body, 0)
+                (csi_len,) = struct.unpack_from(">I", body, 4 + hdr_len)
+            except struct.error as e:
+                raise MalformedField("raw message too short for its own lengths") from e
+            hdr = body[4 : 4 + hdr_len]
+            csi = body[8 + hdr_len : 8 + hdr_len + csi_len]
+            if len(csi) < csi_len:
+                raise MalformedField("raw message too short for its CSI payload")
+            try:
+                return parse_raw_record(hdr, csi, self._width)
+            except (MalformedField, TruncatedCapture):
+                self.skipped += 1
+
+
+def read_raw(path_or_file: str | bytes | os.PathLike[str] | BinaryIO, width: str = "NOHT") -> RawReader:
     """Iterate the lossless driver-native stream (``capture.raw``).
 
     ``width`` is a session property absent from the raw header; pass the monitor
     width the capture used (it is recorded in ``metadata.json``).
+
+    Read ``skipped`` of the returned iterator after the loop: it counts the
+    records whose samples do not match their header.
     """
-    fh = _as_binary(path_or_file)
-    while True:
-        prefix = fh.read(4)
-        if not prefix or len(prefix) < 4:
-            return
-        (msg_len,) = struct.unpack(">I", prefix)
-        body = _read_exactly(fh, msg_len)
-        (hdr_len,) = struct.unpack_from(">I", body, 0)
-        hdr = body[4 : 4 + hdr_len]
-        (csi_len,) = struct.unpack_from(">I", body, 4 + hdr_len)
-        csi = body[8 + hdr_len : 8 + hdr_len + csi_len]
-        yield parse_raw_record(hdr, csi, width)
+    return RawReader(_as_binary(path_or_file), width)

@@ -1,0 +1,27 @@
+# Numbered frames for `csid retention`: 1000 frames/s, the rate VesperCSI used.
+experiment = "inject-1000"
+tag = "csid retention test, not a measurement"
+
+[radio]
+interface = "wlp1s0"
+monitor = "wlp1s0mon0"
+channel = 48
+width = "HT20"
+interval_us = 0
+
+[capture]
+mode = "inject"
+duration = "4m"
+
+[inject]
+rate_hz = 1000
+frame_bytes = 100
+src_mac = "02:4d:4e:00:00:00"
+bitrate_mbps = 6
+seq_in_mac = true
+
+[stream]
+enabled = false
+
+[export]
+on_close = true

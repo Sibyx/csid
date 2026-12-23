@@ -316,6 +316,56 @@ impl SensingLabel {
     }
 }
 
+/// The radio family of a record (`RADIO`, TLV `0x50`).
+///
+/// It decides which clock the record carries and what `vendor_hdr` holds. A
+/// record without the TLV comes from an Intel radio, which is every record
+/// written before the TLV existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Radio {
+    /// `ftm` is the radio clock. `vendor_hdr` is the 272-byte driver header.
+    #[default]
+    Intel,
+    /// mt7915 family. `us` is the radio clock and there is no `ftm`.
+    /// `vendor_hdr` is one [`crate::mediatek`] chain header per chain.
+    MediaTek,
+    /// A code this build does not know, carried verbatim.
+    Unknown(u8),
+}
+
+impl Radio {
+    /// 0 is never written: an Intel record has no `RADIO` field.
+    pub fn to_code(self) -> u8 {
+        match self {
+            Radio::Intel => 0,
+            Radio::MediaTek => 1,
+            Radio::Unknown(v) => v,
+        }
+    }
+
+    pub fn from_code(v: u8) -> Self {
+        match v {
+            0 => Radio::Intel,
+            1 => Radio::MediaTek,
+            other => Radio::Unknown(other),
+        }
+    }
+
+    pub fn is_intel(&self) -> bool {
+        *self == Radio::Intel
+    }
+}
+
+/// Which subcarrier each tone of the matrix is (`TONE_INDEX`, TLV `0x51`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToneGrid {
+    pub spacing_hz: u32,
+    /// One index per tone, in units of `spacing_hz` from the centre of the
+    /// measured band. Ascending, and absent tones leave a gap.
+    pub index: Vec<i16>,
+}
+
 /// A single CSI record: the triple-clock provenance, PHY labels, per-chain
 /// RSSI, geometry, source, and the raw CSI matrix.
 ///
@@ -326,7 +376,16 @@ impl SensingLabel {
 /// [`unwrap_ftm`]: crate::unwrap_ftm
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CsiRecord {
+    /// The radio family. It says which clock is valid.
+    #[serde(default, skip_serializing_if = "Radio::is_intel")]
+    pub radio: Radio,
+    /// The subcarrier of each tone, when the writer knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tones: Option<ToneGrid>,
     /// 320 MHz baseband timestamp (3.125 ns tick). Wraps at 2^32 ticks.
+    ///
+    /// Intel radios only. It is 0 and means nothing when `radio` is another
+    /// family: use [`CsiRecord::radio_clock`].
     pub ftm: u32,
     /// Firmware microsecond clock (wraps ~71.6 min). Third timescale.
     pub us: u32,
@@ -394,6 +453,26 @@ pub struct CsiRecord {
 }
 
 impl CsiRecord {
+    /// The radio's own counter and its rate in Hz. Both counters are 32 bits
+    /// wide, so [`crate::FtmUnwrapper`] unwraps either one.
+    ///
+    /// `None` for a radio family whose clock this build does not know.
+    pub fn radio_clock(&self) -> Option<(u32, u64)> {
+        match self.radio {
+            Radio::Intel => Some((self.ftm, crate::FTM_HZ)),
+            Radio::MediaTek => Some((self.us, 1_000_000)),
+            Radio::Unknown(_) => None,
+        }
+    }
+
+    /// True when the record is the capturing radio's own frame, looped back.
+    ///
+    /// Only an Intel record can say this: its `mono_us` is then absent. The
+    /// other radios have no such field, so its absence says nothing.
+    pub fn is_own_transmission(&self) -> bool {
+        self.radio.is_intel() && self.mono_us.is_none()
+    }
+
     /// Which RX chains actually measured this record.
     ///
     /// A `false` entry means the chain reported [`RSSI_NO_MEASUREMENT`] and its

@@ -1,7 +1,14 @@
-# A common kernel interface for CSI (draft 1)
+# A common kernel interface for CSI (draft 2)
 
-Status: **design draft. No code exists, and it was not sent to any mailing list.**
-All command and attribute names below are proposals.
+Status: **a prototype exists in [`kernel/`](../kernel/README.md). It was not sent
+to any mailing list.** The command and attribute numbers are placeholders.
+
+| Part | State on 2026-12-22 |
+|---|---|
+| cfg80211, mac80211, `mac80211_hwsim` on Linux 7.0 | built, passes 29 checks in a virtual machine |
+| Intel `iwlmvm` | compiled only, never loaded on a radio |
+| Loss counters in our iax driver (patch 0027) | built for the fleet kernel, not installed |
+| `ath11k` | not started, we own no device |
 
 ## Problem
 
@@ -50,16 +57,26 @@ record numbers and loss counters.
 There is no stop command. Closing the socket ends the session, as in peer
 measurement. A crashed tool therefore cannot leave a capture running.
 
+A tool that closes its socket cannot receive `CSI_COMPLETE`. If it wants the final
+counters, it must read `CSI_STATS` before it closes. `CSI_COMPLETE` is for an end
+that the tool did not cause: the interface went down, or the driver stopped.
+
+A radio has one CSI engine, so there is one session per radio, not per interface.
+A second tool gets `EBUSY`.
+
 ### Capabilities
 
 The driver declares, in the wiphy information:
 
 - the trigger: any received frame, or ACK frames of listed peers
-- the filters it supports: address, frame type, rate, minimum interval
+- the filters it supports: address (with the largest number), minimum interval
 - the largest bandwidth, chain count and stream count
-- the sample format
+- the sample format, with the order in each pair (Intel sends the imaginary part
+  first; a reader that swaps the two gets a mirrored phase and a correct amplitude)
 - the radio clock: rate and width in bits
-- the largest number of sessions and of peers
+
+A request for a filter that the radio does not have is refused, not ignored.
+Filters by frame type and by rate are not in the prototype.
 
 The trigger must be explicit. Intel reports CSI for received frames in monitor
 mode. `ath11k` captures for at most ten listed peers. A common interface that
@@ -74,6 +91,13 @@ Three rules apply:
 2. The driver header can be attached verbatim, for fields with no common name.
 3. Each record has `seq`, a 64-bit number that the common layer assigns.
 
+The prototype has an attribute for every field of the profile. Two differences
+remain, and a version for the mailing list must settle them:
+
+- `tone_index` has no spacing in Hz. The profile asks for it.
+- The host time is `CLOCK_BOOTTIME`, as in other nl80211 messages. The clock table
+  of the profile does not name this clock yet.
+
 ### Loss counters
 
 The common layer assigns `seq` when the driver reports a capture, before any step
@@ -87,14 +111,23 @@ that can fail. A gap in `seq` is then a loss inside the host.
 | `receiver_full` | the socket of the tool had no space |
 | `delivered` | records accepted by the socket |
 
-`reported` equals the sum of the other four. The driver can only count what the
-firmware announces. Frames that the radio did not decode stay invisible, so a
-numbered transmitter is still needed for those (`csid retention`).
+`reported` equals the sum of the other four when no capture is in progress. The
+common layer sends the message itself, so it can count `receiver_full`. Today's
+vendor-event function hides the result of the send from the driver.
+
+The driver can only count what the firmware announces. Frames that the radio did
+not decode stay invisible, so a numbered transmitter is still needed for those
+(`csid retention`).
 
 ### Driver side
 
 Two driver operations (`start_csi`, `abort_csi`), and three calls into the common
-layer: begin a record, deliver it, or drop it with a reason.
+layer: begin a record, deliver it, or drop it with a reason. A fourth call tells
+the common layer that the radio cannot continue. `mac80211` passes the two
+operations through to its drivers.
+
+The common layer refuses a record whose length does not match its tone, chain and
+stream counts, and counts it as `incomplete`.
 
 ## What the Intel code does today
 
@@ -106,13 +139,16 @@ warning of the second one 237,000 times on monad08 in the seven days to
 2026-12-20 (commit message of iax patch 0026).
 
 Patch 0026 of our iax tree counts the first three events, and it keeps the record
-that follows a broken one. It does not cover the other rows. It does not raise the
-chunk limit, so it makes the loss visible but does not prevent it.
+that follows a broken one. Patch 0027 counts all the others that a driver can see,
+in the debugfs file `csi_stats`. It also drops a record with a missing middle
+chunk. The driver cannot see a full socket, so its last counter is `handed_over`
+and not `delivered`. Patch 0027 builds for the fleet kernel and is not installed.
 
-**The limit looks one too small.** The constant is 16 chunks and the array has 17
-slots, one for the header. The check rejects slot 16, which is the 16th chunk. A
-report with exactly 16 chunks would fit and is dropped. This is a reading of the
-code. How many chunks the failing reports have is not known.
+**The limit was one too small.** The constant is 16 chunks and the array has 17
+slots, one for the header. The check rejected slot 16, which is the 16th chunk, so
+a report with exactly 16 chunks was dropped although it fits. Patch 0027 accepts
+it. How many chunks the failing reports have is not known, so the effect is not
+known either. Its counter `max_chunks` will show it.
 
 | Event | Result |
 |---|---|
@@ -127,7 +163,7 @@ code. How many chunks the failing reports have is not known.
 
 The last row is worse than a drop, because the record looks valid. A reader must
 compare the data length with the tone, chain and stream counts of the header.
-`csiq::raw` does not do this yet.
+`csiq::raw` does this now: it skips and counts such a record.
 
 ## Open questions
 
@@ -150,10 +186,10 @@ hardware. It helps with tests. It probably does not replace a real driver.
 
 ## Order of work
 
-1. Extend patch 0026 to all loss counters, and expose them in debugfs. This needs
-   no agreement with anyone, and it tests the counter design.
-2. Build the common layer as a patch on one kernel, with `mac80211_hwsim` and the
-   Intel port as the two drivers.
+1. Done: all loss counters in the iax driver (patch 0027). Open: install it on one
+   node that somebody can power-cycle, and read the counters.
+2. Done: the common layer on Linux 7.0, with `mac80211_hwsim`. Open: load the
+   Intel hook on a bench radio, and add a source for this interface to csid.
 3. Get an `ath11k` device, or a partner who has one.
 4. Ask on `linux-wireless` with a short design message, before a full patch series.
    The authors of the `ath11k` capture and the Intel maintainers must be on it.

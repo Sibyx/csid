@@ -1296,6 +1296,8 @@ fn finish_census(
         ..Default::default()
     };
     if let Some(o) = outcome {
+        s.socket_lost = Some(load(&counters.socket_lost));
+        s.socket_buffer_bytes = Some(load(&counters.socket_buffer_bytes));
         s.distinct_transmitters = o.distinct_transmitters;
         s.distinct_capped = o.distinct_capped;
         s.top = o.top;
@@ -1444,6 +1446,8 @@ fn finish_timesync(
     let Some(log) = log else {
         return s; // never started; `error` already says why
     };
+    s.socket_lost = Some(counters.socket_lost.load(Ordering::Relaxed));
+    s.socket_buffer_bytes = Some(counters.socket_buffer_bytes.load(Ordering::Relaxed));
 
     // The index refuses to pair when it overflowed its memory budget, because a
     // partial pairing is indistinguishable in the output from frames that

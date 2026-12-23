@@ -350,7 +350,7 @@ pub fn summary_payload(
         "ntx": rec.ntx,
         "ntone": rec.ntone,
         "mcs": rec.phy.as_ref().map(|p| p.mcs),
-        "loopback": rec.mono_us.is_none(),
+        "loopback": rec.is_own_transmission(),
         "amp": amp,
     });
     serde_json::to_vec(&v).unwrap_or_default()
@@ -655,6 +655,8 @@ mod tests {
             bw_antsel: None,
             mono_us: Some(5),
             vendor_hdr: Some(vec![0xaa; 272]),
+            radio: Default::default(),
+            tones: None,
             node: Default::default(),
             sensing: None,
             seq: 7,

@@ -93,6 +93,15 @@ with Capture.open("capture.csiq.zst") as cap:
 
 ## Changes
 
+- **0.4.0** (csid 0.11.0): `read_raw` leaves out a record with fewer samples than its
+  header says and counts it in `skipped` of the iterator it returns (`RawReader`).
+  Before, it returned the record and `matrix()` raised later. `parse_raw_record`
+  raises `MalformedField` for such a record. The file is now opened when `read_raw`
+  is called, not at the first record. New in the same version: MediaTek records (`RADIO`, TLV `0x50`, and `TONE_INDEX`, `0x51`) as
+  `rec.radio`, `rec.tone_spacing_hz` and `rec.tone_index`. `rec.radio_clock` and
+  `clock.radio_seconds()` time a record of any known radio. `clock.ftm_seconds()`
+  raises `FieldNotRecorded` on a MediaTek capture. `received()` yields every MediaTek
+  record.
 - **0.3.0** (csid 0.5.0): `SENSING` (TLV `0x30`) decoded into `rec.sensing`
   (`SensingLabel`: kind, setup ID, instance ID, offset, the sender's send time), and
   `decode_sensing`. A label version this reader does not know, or a value shorter than
@@ -138,8 +147,10 @@ it. Reading it needs the monitor width, which the raw header does not carry:
 
 ```python
 from csiq import read_raw
-for rec in read_raw("capture.raw", width="80MHz"):
+records = read_raw("capture.raw", width="80MHz")
+for rec in records:
     ...
+print(records.skipped)   # records whose samples do not match their header
 ```
 
 ## Tests

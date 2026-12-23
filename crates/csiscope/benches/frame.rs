@@ -53,6 +53,8 @@ fn record(i: u64, ntone: u16, nchain: u8) -> CsiRecord {
         bw_antsel: None,
         mono_us: None,
         vendor_hdr: None,
+        radio: Default::default(),
+        tones: None,
         sensing: None,
         node: Default::default(),
         seq: 0,

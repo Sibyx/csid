@@ -1,0 +1,1610 @@
+Subject: [PATCH RFC] wifi: cfg80211: add a CSI interface
+
+Drivers that report channel state information (CSI) each have their own
+control path and record format: debugfs files with a vendor event, or
+debugfs files with a relay file. A tool needs new code for each radio, and
+none of the paths says how many captures were lost on the way.
+
+Add a session interface to nl80211, with the ownership rules of peer
+measurement: CSI_START returns a cookie, results go only to the socket that
+asked, and closing the socket ends the session. There is no stop command.
+
+It adds what a continuous stream needs. cfg80211 numbers every capture when
+the driver begins to report it, before anything can fail, and every capture
+ends in one of four counters: incomplete, no_memory, receiver_full or
+delivered. A gap in the numbers is a loss in the host. cfg80211 sends the
+message itself, so it sees when the socket is full.
+
+A value that the radio did not report is absent from the record. The header
+of the driver can be attached verbatim. A record whose length does not fit
+its own dimensions is refused.
+
+mac80211 passes the two operations through to the driver. mac80211_hwsim
+implements them with synthetic samples and can inject faults, for tests.
+
+The command and attribute numbers are placeholders. They are not assigned,
+and a mainline kernel may give them another meaning.
+
+Applies to Linux 7.0. RFC, not sent to a mailing list.
+---
+ drivers/net/wireless/virtual/mac80211_hwsim.c | 170 ++++++++
+ include/net/cfg80211.h                        | 182 ++++++++
+ include/net/mac80211.h                        |   8 +
+ include/uapi/linux/nl80211.h                  | 208 ++++++++++
+ net/mac80211/cfg.c                            |  16 +
+ net/mac80211/driver-ops.h                     |  18 +
+ net/wireless/Makefile                         |   2 +-
+ net/wireless/core.c                           |   8 +
+ net/wireless/core.h                           |  13 +
+ net/wireless/csi.c                            | 570 ++++++++++++++++++++++++++
+ net/wireless/nl80211.c                        |  32 ++
+ net/wireless/nl80211.h                        |   7 +
+ net/wireless/rdev-ops.h                       |  14 +
+ 13 files changed, 1247 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/virtual/mac80211_hwsim.c b/drivers/net/wireless/virtual/mac80211_hwsim.c
+index 1b6e55e..917983c 100644
+--- a/drivers/net/wireless/virtual/mac80211_hwsim.c
++++ b/drivers/net/wireless/virtual/mac80211_hwsim.c
+@@ -659,6 +659,10 @@ struct mac80211_hwsim_link_data {
+ 	struct hrtimer beacon_timer;
+ };
+ 
++#define HWSIM_CSI_RX	2
++#define HWSIM_CSI_TX	2
++#define HWSIM_CSI_TONES	52
++
+ struct mac80211_hwsim_data {
+ 	struct list_head list;
+ 	struct rhash_head rht;
+@@ -752,6 +756,15 @@ struct mac80211_hwsim_data {
+ 	struct cfg80211_pmsr_request *pmsr_request;
+ 	struct wireless_dev *pmsr_request_wdev;
+ 
++	/* protects everything below, taken in softirq context too */
++	spinlock_t csi_lock;
++	const struct cfg80211_csi_request *csi_request;
++	u64 csi_last_us;
++	u32 csi_count;
++	/* faults to inject: every Nth capture, 0 for none */
++	u32 csi_drop_every, csi_short_every;
++	__le16 csi_data[HWSIM_CSI_RX * HWSIM_CSI_TX * HWSIM_CSI_TONES * 2];
++
+ 	struct mac80211_hwsim_link_data link_data[IEEE80211_MLD_MAX_NUM_LINKS];
+ 
+ 	struct ieee80211_vif *nan_device_vif;
+@@ -1732,6 +1745,150 @@ static void mac80211_hwsim_add_vendor_rtap(struct sk_buff *skb)
+ #endif
+ }
+ 
++static const struct cfg80211_csi_capabilities hwsim_csi_capa = {
++	.triggers = BIT(NL80211_CSI_TRIGGER_RX_FRAME),
++	.format = NL80211_CSI_FORMAT_S16_IQ_LE,
++	.max_width = NL80211_CHAN_WIDTH_20,
++	.clock_khz = 1000,
++	.clock_bits = 64,
++	.max_rx_chains = HWSIM_CSI_RX,
++	.max_tx_streams = HWSIM_CSI_TX,
++	.max_addrs = 4,
++	.min_interval = 1,
++};
++
++static int mac80211_hwsim_start_csi(struct ieee80211_hw *hw,
++				    const struct cfg80211_csi_request *request)
++{
++	struct mac80211_hwsim_data *data = hw->priv;
++
++	spin_lock_bh(&data->csi_lock);
++	data->csi_request = request;
++	data->csi_last_us = 0;
++	data->csi_count = 0;
++	spin_unlock_bh(&data->csi_lock);
++	return 0;
++}
++
++static void mac80211_hwsim_abort_csi(struct ieee80211_hw *hw,
++				     const struct cfg80211_csi_request *request)
++{
++	struct mac80211_hwsim_data *data = hw->priv;
++
++	spin_lock_bh(&data->csi_lock);
++	data->csi_request = NULL;
++	spin_unlock_bh(&data->csi_lock);
++}
++
++static bool hwsim_csi_wanted(struct mac80211_hwsim_data *data,
++			     const u8 *tx_addr, u64 now)
++{
++	const struct cfg80211_csi_request *req = data->csi_request;
++	unsigned int i;
++
++	if (!req)
++		return false;
++
++	for (i = 0; i < req->n_addrs; i++)
++		if (tx_addr && ether_addr_equal(req->addrs[i].addr, tx_addr))
++			break;
++	if (req->n_addrs && i == req->n_addrs)
++		return false;
++
++	if (req->min_interval_us && data->csi_last_us &&
++	    now - data->csi_last_us < req->min_interval_us)
++		return false;
++
++	data->csi_last_us = now;
++	return true;
++}
++
++/*
++ * Not a channel model: every sample states its own position, so a reader can
++ * check the order of the samples and that nothing was cut.
++ */
++static void hwsim_csi_report(struct mac80211_hwsim_data *data,
++			     const struct ieee80211_rx_status *rx_status,
++			     const struct ieee80211_hdr *hdr, unsigned int len)
++{
++	struct wiphy *wiphy = data->hw->wiphy;
++	const u8 *tx_addr = len >= 16 ? hdr->addr2 : NULL;
++	struct ieee80211_supported_band *sband;
++	struct cfg80211_csi_record rec = {
++		.valid = CFG80211_CSI_VALID_RADIO_TIME |
++			 CFG80211_CSI_VALID_FREQ,
++		.data = data->csi_data,
++		.data_len = sizeof(data->csi_data),
++		.n_tone = HWSIM_CSI_TONES,
++		.n_rx = HWSIM_CSI_RX,
++		.n_tx = HWSIM_CSI_TX,
++		.rssi_chains = BIT(HWSIM_CSI_RX) - 1,
++		.rssi = { rx_status->signal, rx_status->signal },
++		.radio_time = rx_status->mactime,
++		.freq = rx_status->freq,
++	};
++	struct cfg80211_csi_token token;
++	s16 tone_index[HWSIM_CSI_TONES];
++	int rx, tx, tone, n = 0;
++
++	spin_lock_bh(&data->csi_lock);
++	if (!hwsim_csi_wanted(data, tx_addr, rx_status->mactime) ||
++	    !cfg80211_csi_begin(wiphy, &token))
++		goto unlock;
++
++	data->csi_count++;
++	if (data->csi_drop_every &&
++	    data->csi_count % data->csi_drop_every == 0) {
++		cfg80211_csi_drop(wiphy, &token, CFG80211_CSI_DROP_INCOMPLETE);
++		goto unlock;
++	}
++
++	for (rx = 0; rx < HWSIM_CSI_RX; rx++)
++		for (tx = 0; tx < HWSIM_CSI_TX; tx++)
++			for (tone = 0; tone < HWSIM_CSI_TONES; tone++) {
++				data->csi_data[n++] =
++					cpu_to_le16(1000 * (rx + 1) + tone);
++				data->csi_data[n++] =
++					cpu_to_le16(-1000 * (tx + 1) - tone);
++			}
++
++	/* legacy OFDM tones: -26..-1, 1..26 */
++	for (tone = 0; tone < HWSIM_CSI_TONES; tone++)
++		tone_index[tone] = tone < 26 ? tone - 26 : tone - 25;
++	rec.tone_index = tone_index;
++
++	if (tx_addr) {
++		ether_addr_copy(rec.tx_addr, tx_addr);
++		rec.valid |= CFG80211_CSI_VALID_TX_ADDR;
++	}
++
++	sband = wiphy->bands[rx_status->band];
++	if (rx_status->encoding == RX_ENC_LEGACY && sband &&
++	    rx_status->rate_idx < sband->n_bitrates) {
++		rec.rate.legacy = sband->bitrates[rx_status->rate_idx].bitrate;
++		rec.rate.bw = RATE_INFO_BW_20;
++		rec.valid |= CFG80211_CSI_VALID_RATE;
++	}
++
++	if (data->csi_short_every &&
++	    data->csi_count % data->csi_short_every == 0)
++		rec.data_len -= 4;
++
++	cfg80211_csi_deliver(wiphy, &token, &rec, GFP_ATOMIC);
++unlock:
++	spin_unlock_bh(&data->csi_lock);
++}
++
++static int hwsim_csi_end_write(void *dat, u64 val)
++{
++	struct mac80211_hwsim_data *data = dat;
++
++	cfg80211_csi_ended(data->hw->wiphy);
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(hwsim_fops_csi_end, NULL, hwsim_csi_end_write,
++			 "%llu\n");
++
+ static void mac80211_hwsim_rx(struct mac80211_hwsim_data *data,
+ 			      struct ieee80211_rx_status *rx_status,
+ 			      struct sk_buff *skb)
+@@ -1762,6 +1919,8 @@ static void mac80211_hwsim_rx(struct mac80211_hwsim_data *data,
+ 		rcu_read_unlock();
+ 	}
+ 
++	hwsim_csi_report(data, rx_status, hdr, skb->len);
++
+ 	memcpy(IEEE80211_SKB_RXCB(skb), rx_status, sizeof(*rx_status));
+ 
+ 	mac80211_hwsim_add_vendor_rtap(skb);
+@@ -4185,6 +4344,8 @@ static int mac80211_hwsim_change_nan_config(struct ieee80211_hw *hw,
+ 	.get_et_strings = mac80211_hwsim_get_et_strings,	\
+ 	.start_pmsr = mac80211_hwsim_start_pmsr,		\
+ 	.abort_pmsr = mac80211_hwsim_abort_pmsr,		\
++	.start_csi = mac80211_hwsim_start_csi,			\
++	.abort_csi = mac80211_hwsim_abort_csi,			\
+ 	.start_nan = mac80211_hwsim_start_nan,                  \
+ 	.stop_nan = mac80211_hwsim_stop_nan,                    \
+ 	.nan_change_conf = mac80211_hwsim_change_nan_config,    \
+@@ -5800,6 +5961,9 @@ static int mac80211_hwsim_new_radio(struct genl_info *info,
+ 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+ 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_PUNCT);
+ 
++	spin_lock_init(&data->csi_lock);
++	hw->wiphy->csi_capa = &hwsim_csi_capa;
++
+ 	for (i = 0; i < ARRAY_SIZE(data->link_data); i++) {
+ 		hrtimer_setup(&data->link_data[i].beacon_timer, mac80211_hwsim_beacon,
+ 			      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_SOFT);
+@@ -5827,6 +5991,12 @@ static int mac80211_hwsim_new_radio(struct genl_info *info,
+ 			    &hwsim_fops_group);
+ 	debugfs_create_file("rx_rssi", 0666, data->debugfs, data,
+ 			    &hwsim_fops_rx_rssi);
++	debugfs_create_u32("csi_drop_every", 0600, data->debugfs,
++			   &data->csi_drop_every);
++	debugfs_create_u32("csi_short_every", 0600, data->debugfs,
++			   &data->csi_short_every);
++	debugfs_create_file("csi_end", 0200, data->debugfs, data,
++			    &hwsim_fops_csi_end);
+ 	if (!data->use_chanctx)
+ 		debugfs_create_file("dfs_simulate_radar", 0222,
+ 				    data->debugfs,
+diff --git a/include/net/cfg80211.h b/include/net/cfg80211.h
+index fc01de1..09803a8 100644
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -4401,6 +4401,26 @@ struct cfg80211_pmsr_request_peer {
+ 	struct cfg80211_pmsr_ftm_request_peer ftm;
+ };
+ 
++/**
++ * struct cfg80211_csi_request - parameters of a CSI session
++ * @cookie: identifies the session
++ * @trigger: what makes the radio report
++ * @min_interval_us: least time between two records, 0 for no limit
++ * @n_addrs: number of @addrs, 0 for every transmitter
++ * @addrs: transmitters to report
++ *
++ * Valid for the driver from start_csi() until abort_csi() returns.
++ */
++struct cfg80211_csi_request {
++	u64 cookie;
++	enum nl80211_csi_trigger trigger;
++	u32 min_interval_us;
++	unsigned int n_addrs;
++	struct {
++		u8 addr[ETH_ALEN] __aligned(2);
++	} addrs[] __counted_by(n_addrs);
++};
++
+ /**
+  * struct cfg80211_pmsr_request - peer measurement request
+  * @cookie: cookie, set by cfg80211
+@@ -4852,6 +4872,11 @@ struct mgmt_frame_regs {
+  * @start_pmsr: start peer measurement (e.g. FTM)
+  * @abort_pmsr: abort peer measurement
+  *
++ * @start_csi: start to report CSI, see cfg80211_csi_begin(). A filter the
++ *	driver declared must be applied. May sleep.
++ * @abort_csi: stop to report CSI. When it returns, the driver no longer uses
++ *	the request. May sleep.
++ *
+  * @update_owe_info: Provide updated OWE info to driver. Driver implementing SME
+  *	but offloading OWE processing to the user space will get the updated
+  *	DH IE through this interface.
+@@ -5236,6 +5261,10 @@ struct cfg80211_ops {
+ 			      struct cfg80211_pmsr_request *request);
+ 	void	(*abort_pmsr)(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 			      struct cfg80211_pmsr_request *request);
++	int	(*start_csi)(struct wiphy *wiphy,
++			     const struct cfg80211_csi_request *request);
++	void	(*abort_csi)(struct wiphy *wiphy,
++			     const struct cfg80211_csi_request *request);
+ 	int	(*update_owe_info)(struct wiphy *wiphy, struct net_device *dev,
+ 				   struct cfg80211_update_owe_info *owe_info);
+ 	int	(*probe_mesh_link)(struct wiphy *wiphy, struct net_device *dev,
+@@ -5679,6 +5708,30 @@ struct wiphy_iftype_ext_capab {
+ const struct wiphy_iftype_ext_capab *
+ cfg80211_get_iftype_ext_capa(struct wiphy *wiphy, enum nl80211_iftype type);
+ 
++/**
++ * struct cfg80211_csi_capabilities - what a radio can report as CSI
++ * @triggers: bitmap of &enum nl80211_csi_trigger
++ * @format: encoding of the samples
++ * @max_width: widest bandwidth
++ * @clock_khz: rate of &cfg80211_csi_record.radio_time, 0 for no such clock
++ * @clock_bits: width at which that clock wraps
++ * @max_rx_chains: most receive chains
++ * @max_tx_streams: most transmit streams
++ * @max_addrs: most addresses in the filter
++ * @min_interval: the radio can limit the rate
++ */
++struct cfg80211_csi_capabilities {
++	u32 triggers;
++	enum nl80211_csi_format format;
++	enum nl80211_chan_width max_width;
++	u32 clock_khz;
++	u8 clock_bits;
++	u8 max_rx_chains;
++	u8 max_tx_streams;
++	unsigned int max_addrs;
++	u8 min_interval:1;
++};
++
+ /**
+  * struct cfg80211_pmsr_capabilities - cfg80211 peer measurement capabilities
+  * @max_peers: maximum number of peers in a single measurement
+@@ -6031,6 +6084,7 @@ struct wiphy_nan_capa {
+  *	@support_mbssid must be set for this to have any effect.
+  *
+  * @pmsr_capa: peer measurement capabilities
++ * @csi_capa: CSI capabilities, %NULL when the radio reports none
+  *
+  * @tid_config_support: describes the per-TID config support that the
+  *	device has
+@@ -6210,6 +6264,7 @@ struct wiphy {
+ 	   support_only_he_mbssid:1;
+ 
+ 	const struct cfg80211_pmsr_capabilities *pmsr_capa;
++	const struct cfg80211_csi_capabilities *csi_capa;
+ 
+ 	struct {
+ 		u64 peer, vif;
+@@ -10053,6 +10108,133 @@ void cfg80211_pmsr_complete(struct wireless_dev *wdev,
+ 			    struct cfg80211_pmsr_request *req,
+ 			    gfp_t gfp);
+ 
++/**
++ * struct cfg80211_csi_stats - counters of a CSI session
++ * @reported: captures the driver began to report
++ * @incomplete: a part was missing or malformed
++ * @no_memory: the message could not be built
++ * @receiver_full: the socket had no space
++ * @delivered: accepted by the socket
++ */
++struct cfg80211_csi_stats {
++	u64 reported;
++	u64 incomplete;
++	u64 no_memory;
++	u64 receiver_full;
++	u64 delivered;
++};
++
++/**
++ * struct cfg80211_csi_token - one capture, from its begin to its end
++ * @cookie: session it belongs to
++ * @seq: its number in the session
++ * @boottime_ns: when it began
++ */
++struct cfg80211_csi_token {
++	u64 cookie;
++	u64 seq;
++	u64 boottime_ns;
++};
++
++/**
++ * enum cfg80211_csi_drop_reason - why a driver gives a capture up
++ * @CFG80211_CSI_DROP_INCOMPLETE: a part was missing or malformed
++ * @CFG80211_CSI_DROP_NO_MEMORY: no memory to hold it
++ */
++enum cfg80211_csi_drop_reason {
++	CFG80211_CSI_DROP_INCOMPLETE,
++	CFG80211_CSI_DROP_NO_MEMORY,
++};
++
++#define CFG80211_CSI_VALID_RADIO_TIME	BIT(0)
++#define CFG80211_CSI_VALID_TX_ADDR	BIT(1)
++#define CFG80211_CSI_VALID_FREQ		BIT(2)
++#define CFG80211_CSI_VALID_RX_WIDTH	BIT(3)
++#define CFG80211_CSI_VALID_RATE		BIT(4)
++
++/**
++ * struct cfg80211_csi_record - one CSI record
++ * @valid: CFG80211_CSI_VALID_* bits. A value whose bit is not set is absent
++ *	from the message; do not guess one
++ * @data: samples in the format of the capabilities
++ * @data_len: must fit @n_tone, @n_rx and @n_tx, else the record is refused
++ * @n_tone: tones
++ * @n_rx: receive chains
++ * @n_tx: transmit streams
++ * @rssi_chains: bitmap of chains with a measured @rssi
++ * @rssi: dBm per receive chain
++ * @radio_time: clock of the radio
++ * @tx_addr: transmitter
++ * @freq: control channel in MHz
++ * @rx_width: width of the receiver
++ * @rate: rate and width of the frame
++ * @tone_index: subcarrier index of each tone, or %NULL
++ * @gain: receiver gain per chain, or %NULL
++ * @vendor_hdr: header of the driver, or %NULL
++ * @vendor_hdr_len: its length
++ */
++struct cfg80211_csi_record {
++	u32 valid;
++	const void *data;
++	size_t data_len;
++	u16 n_tone;
++	u8 n_rx, n_tx;
++	u8 rssi_chains;
++	s8 rssi[8];
++	u64 radio_time;
++	u8 tx_addr[ETH_ALEN];
++	u32 freq;
++	enum nl80211_chan_width rx_width;
++	struct rate_info rate;
++	const s16 *tone_index;
++	const u8 *gain;
++	const void *vendor_hdr;
++	size_t vendor_hdr_len;
++};
++
++/**
++ * cfg80211_csi_begin - the radio began to report a capture
++ * @wiphy: the radio
++ * @token: filled for the later call
++ *
++ * Call it at the first sign of a capture, before anything can fail. Every
++ * capture that begins must end in cfg80211_csi_deliver() or cfg80211_csi_drop().
++ * Process or softirq context.
++ *
++ * Return: false when nobody listens; then forget the capture.
++ */
++bool cfg80211_csi_begin(struct wiphy *wiphy, struct cfg80211_csi_token *token);
++
++/**
++ * cfg80211_csi_deliver - send a complete capture to the reader
++ * @wiphy: the radio
++ * @token: from cfg80211_csi_begin()
++ * @rec: the record; not used after the call
++ * @gfp: allocation flags
++ */
++void cfg80211_csi_deliver(struct wiphy *wiphy,
++			  const struct cfg80211_csi_token *token,
++			  const struct cfg80211_csi_record *rec, gfp_t gfp);
++
++/**
++ * cfg80211_csi_drop - count a capture that cannot be delivered
++ * @wiphy: the radio
++ * @token: from cfg80211_csi_begin()
++ * @reason: why
++ */
++void cfg80211_csi_drop(struct wiphy *wiphy,
++		       const struct cfg80211_csi_token *token,
++		       enum cfg80211_csi_drop_reason reason);
++
++/**
++ * cfg80211_csi_ended - the radio cannot continue the session
++ * @wiphy: the radio
++ *
++ * For a firmware restart, for example. abort_csi() is called later, and the
++ * reader gets %NL80211_CMD_CSI_COMPLETE. Any context but hard interrupt.
++ */
++void cfg80211_csi_ended(struct wiphy *wiphy);
++
+ /**
+  * cfg80211_iftype_allowed - check whether the interface can be allowed
+  * @wiphy: the wiphy
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index adce214..45a45d0 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -4495,6 +4495,10 @@ struct ieee80211_prep_tx_info {
+  *
+  * @start_pmsr: start peer measurement (e.g. FTM) (this call can sleep)
+  * @abort_pmsr: abort peer measurement (this call can sleep)
++ * @start_csi: start to report CSI (this call can sleep). Report with
++ *	cfg80211_csi_begin() and the wiphy of @hw. A restart of the
++ *	hardware does not start it again: call cfg80211_csi_ended() then.
++ * @abort_csi: stop to report CSI (this call can sleep)
+  * @set_tid_config: Apply TID specific configurations. This callback may sleep.
+  * @reset_tid_config: Reset TID specific configuration for the peer.
+  *	This callback may sleep.
+@@ -4901,6 +4905,10 @@ struct ieee80211_ops {
+ 			  struct cfg80211_pmsr_request *request);
+ 	void (*abort_pmsr)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			   struct cfg80211_pmsr_request *request);
++	int (*start_csi)(struct ieee80211_hw *hw,
++			 const struct cfg80211_csi_request *request);
++	void (*abort_csi)(struct ieee80211_hw *hw,
++			  const struct cfg80211_csi_request *request);
+ 	int (*set_tid_config)(struct ieee80211_hw *hw,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta,
+diff --git a/include/uapi/linux/nl80211.h b/include/uapi/linux/nl80211.h
+index b63f718..8957292 100644
+--- a/include/uapi/linux/nl80211.h
++++ b/include/uapi/linux/nl80211.h
+@@ -1349,6 +1349,20 @@
+  *	control EPCS configuration. Used to notify userland on the current state
+  *	of EPCS.
+  *
++ * @NL80211_CMD_CSI_START: Start a channel state information (CSI) session on
++ *	the interface, with the parameters in %NL80211_ATTR_CSI_REQ. The
++ *	session belongs to the requesting socket and ends when that socket is
++ *	closed; there is no stop command. One session per wiphy. The cookie is
++ *	returned in the extended ACK. A result can arrive before that ACK.
++ *	Provide a socket buffer that is large enough for the record rate.
++ * @NL80211_CMD_CSI_RESULT: One CSI record (%NL80211_ATTR_CSI_RECORD), sent
++ *	only to the socket that started the session.
++ * @NL80211_CMD_CSI_STATS: Read the counters of the running session
++ *	(%NL80211_ATTR_CSI_STATS). A reader that wants its final counters asks
++ *	for them before it closes the socket.
++ * @NL80211_CMD_CSI_COMPLETE: The session ended for a reason other than its
++ *	socket being closed (interface down, driver), with the final counters.
++ *
+  * @NL80211_CMD_NAN_NEXT_DW_NOTIFICATION: This command is used to notify
+  *	user space about the next NAN Discovery Window (DW). User space may use
+  *	it to prepare frames to be sent in the next DW.
+@@ -1624,6 +1638,11 @@ enum nl80211_commands {
+ 	NL80211_CMD_NAN_NEXT_DW_NOTIFICATION,
+ 	NL80211_CMD_NAN_CLUSTER_JOINED,
+ 
++	NL80211_CMD_CSI_START,
++	NL80211_CMD_CSI_RESULT,
++	NL80211_CMD_CSI_STATS,
++	NL80211_CMD_CSI_COMPLETE,
++
+ 	/* add new commands above here */
+ 
+ 	/* used to define NL80211_CMD_MAX below */
+@@ -2977,6 +2996,15 @@ enum nl80211_commands {
+  * @NL80211_ATTR_EPP_PEER: A flag attribute to indicate if the peer is an EPP
+  *	STA. Used with %NL80211_CMD_NEW_STA and %NL80211_CMD_ADD_LINK_STA
+  *
++ * @NL80211_ATTR_CSI_CAPA: Nested, CSI capabilities of the wiphy, see
++ *	&enum nl80211_csi_capa_attr.
++ * @NL80211_ATTR_CSI_REQ: Nested, parameters of %NL80211_CMD_CSI_START, see
++ *	&enum nl80211_csi_req_attr.
++ * @NL80211_ATTR_CSI_RECORD: Nested, one CSI record, see
++ *	&enum nl80211_csi_rec_attr.
++ * @NL80211_ATTR_CSI_STATS: Nested, counters of a CSI session, see
++ *	&enum nl80211_csi_stats_attr.
++ *
+  * @NL80211_ATTR_UHR_CAPABILITY: UHR Capability information element (from
+  *	association request when used with NL80211_CMD_NEW_STATION). Can be set
+  *	only if HE/EHT are also available.
+@@ -3557,6 +3585,11 @@ enum nl80211_attrs {
+ 	NL80211_ATTR_UHR_CAPABILITY,
+ 	NL80211_ATTR_DISABLE_UHR,
+ 
++	NL80211_ATTR_CSI_CAPA,
++	NL80211_ATTR_CSI_REQ,
++	NL80211_ATTR_CSI_RECORD,
++	NL80211_ATTR_CSI_STATS,
++
+ 	/* add attributes here, update the policy in nl80211.c */
+ 
+ 	__NL80211_ATTR_AFTER_LAST,
+@@ -8534,4 +8567,179 @@ enum nl80211_nan_capabilities {
+ 	NL80211_NAN_CAPABILITIES_MAX = __NL80211_NAN_CAPABILITIES_LAST - 1,
+ };
+ 
++/**
++ * enum nl80211_csi_trigger - what makes the radio report CSI
++ *
++ * @NL80211_CSI_TRIGGER_RX_FRAME: any frame the radio receives and decodes
++ * @NL80211_CSI_TRIGGER_PEER_ACK: the ACK of a listed peer
++ * @NUM_NL80211_CSI_TRIGGERS: internal
++ */
++enum nl80211_csi_trigger {
++	NL80211_CSI_TRIGGER_RX_FRAME,
++	NL80211_CSI_TRIGGER_PEER_ACK,
++
++	/* keep last */
++	NUM_NL80211_CSI_TRIGGERS,
++};
++
++/**
++ * enum nl80211_csi_format - encoding of %NL80211_CSI_REC_ATTR_DATA
++ *
++ * @NL80211_CSI_FORMAT_S16_IQ_LE: pairs of little-endian signed 16-bit values,
++ *	I then Q; tones vary fastest, then transmit streams, then receive chains
++ * @NL80211_CSI_FORMAT_S16_QI_LE: the same layout, but Q then I in each pair
++ */
++enum nl80211_csi_format {
++	NL80211_CSI_FORMAT_S16_IQ_LE,
++	NL80211_CSI_FORMAT_S16_QI_LE,
++};
++
++/**
++ * enum nl80211_csi_capa_attr - CSI capabilities
++ *
++ * @__NL80211_CSI_CAPA_ATTR_INVALID: invalid
++ * @NL80211_CSI_CAPA_ATTR_TRIGGERS: u32 bitmap of &enum nl80211_csi_trigger
++ * @NL80211_CSI_CAPA_ATTR_FORMAT: u32, &enum nl80211_csi_format
++ * @NL80211_CSI_CAPA_ATTR_MAX_WIDTH: u32, &enum nl80211_chan_width
++ * @NL80211_CSI_CAPA_ATTR_MAX_RX_CHAINS: u8
++ * @NL80211_CSI_CAPA_ATTR_MAX_TX_STREAMS: u8
++ * @NL80211_CSI_CAPA_ATTR_MAX_ADDRS: u32, addresses the radio can filter
++ * @NL80211_CSI_CAPA_ATTR_MIN_INTERVAL: flag, the radio can limit the rate
++ * @NL80211_CSI_CAPA_ATTR_CLOCK_KHZ: u32, rate of
++ *	%NL80211_CSI_REC_ATTR_RADIO_TIME; absent if the radio has no such clock
++ * @NL80211_CSI_CAPA_ATTR_CLOCK_BITS: u8, width at which that clock wraps
++ * @NUM_NL80211_CSI_CAPA_ATTR: internal
++ * @NL80211_CSI_CAPA_ATTR_MAX: highest attribute
++ */
++enum nl80211_csi_capa_attr {
++	__NL80211_CSI_CAPA_ATTR_INVALID,
++
++	NL80211_CSI_CAPA_ATTR_TRIGGERS,
++	NL80211_CSI_CAPA_ATTR_FORMAT,
++	NL80211_CSI_CAPA_ATTR_MAX_WIDTH,
++	NL80211_CSI_CAPA_ATTR_MAX_RX_CHAINS,
++	NL80211_CSI_CAPA_ATTR_MAX_TX_STREAMS,
++	NL80211_CSI_CAPA_ATTR_MAX_ADDRS,
++	NL80211_CSI_CAPA_ATTR_MIN_INTERVAL,
++	NL80211_CSI_CAPA_ATTR_CLOCK_KHZ,
++	NL80211_CSI_CAPA_ATTR_CLOCK_BITS,
++
++	/* keep last */
++	NUM_NL80211_CSI_CAPA_ATTR,
++	NL80211_CSI_CAPA_ATTR_MAX = NUM_NL80211_CSI_CAPA_ATTR - 1
++};
++
++/**
++ * enum nl80211_csi_req_attr - parameters of a CSI session
++ *
++ * A filter the radio does not have is refused, never ignored.
++ *
++ * @__NL80211_CSI_REQ_ATTR_INVALID: invalid
++ * @NL80211_CSI_REQ_ATTR_TRIGGER: u32, &enum nl80211_csi_trigger, required
++ * @NL80211_CSI_REQ_ATTR_ADDRS: nested array of transmitter addresses; absent
++ *	means every transmitter
++ * @NL80211_CSI_REQ_ATTR_MIN_INTERVAL: u32, microseconds between two records
++ * @NUM_NL80211_CSI_REQ_ATTR: internal
++ * @NL80211_CSI_REQ_ATTR_MAX: highest attribute
++ */
++enum nl80211_csi_req_attr {
++	__NL80211_CSI_REQ_ATTR_INVALID,
++
++	NL80211_CSI_REQ_ATTR_TRIGGER,
++	NL80211_CSI_REQ_ATTR_ADDRS,
++	NL80211_CSI_REQ_ATTR_MIN_INTERVAL,
++
++	/* keep last */
++	NUM_NL80211_CSI_REQ_ATTR,
++	NL80211_CSI_REQ_ATTR_MAX = NUM_NL80211_CSI_REQ_ATTR - 1
++};
++
++/**
++ * enum nl80211_csi_rec_attr - one CSI record
++ *
++ * A value the radio did not report is absent. It is never zero.
++ *
++ * @__NL80211_CSI_REC_ATTR_INVALID: invalid
++ * @NL80211_CSI_REC_ATTR_PAD: padding
++ * @NL80211_CSI_REC_ATTR_SEQ: u64, number of the capture in the session, from
++ *	zero. Assigned before anything can fail, so a gap is a loss in the host.
++ * @NL80211_CSI_REC_ATTR_BOOTTIME_NS: u64, CLOCK_BOOTTIME when the driver began
++ *	to report the capture
++ * @NL80211_CSI_REC_ATTR_RADIO_TIME: u64, clock of the radio, see
++ *	%NL80211_CSI_CAPA_ATTR_CLOCK_KHZ
++ * @NL80211_CSI_REC_ATTR_N_RX: u8, receive chains
++ * @NL80211_CSI_REC_ATTR_N_TX: u8, transmit streams
++ * @NL80211_CSI_REC_ATTR_N_TONE: u16, tones
++ * @NL80211_CSI_REC_ATTR_TX_ADDR: transmitter address as the radio reported it
++ * @NL80211_CSI_REC_ATTR_FREQ: u32, control channel frequency in MHz
++ * @NL80211_CSI_REC_ATTR_RX_WIDTH: u32, &enum nl80211_chan_width of the
++ *	RECEIVER; the width of the frame is in the rate
++ * @NL80211_CSI_REC_ATTR_RATE: nested, &enum nl80211_rate_info of the frame
++ * @NL80211_CSI_REC_ATTR_RSSI: nested, s8 dBm per receive chain, attribute type
++ *	is chain + 1; a chain without a measurement is absent
++ * @NL80211_CSI_REC_ATTR_TONE_INDEX: array of host-endian s16, subcarrier index
++ *	of each tone
++ * @NL80211_CSI_REC_ATTR_GAIN: array of u8, receiver gain per receive chain, in
++ *	the unit of the driver
++ * @NL80211_CSI_REC_ATTR_VENDOR_HDR: header of the driver, verbatim
++ * @NL80211_CSI_REC_ATTR_DATA: the samples, see &enum nl80211_csi_format
++ * @NUM_NL80211_CSI_REC_ATTR: internal
++ * @NL80211_CSI_REC_ATTR_MAX: highest attribute
++ */
++enum nl80211_csi_rec_attr {
++	__NL80211_CSI_REC_ATTR_INVALID,
++
++	NL80211_CSI_REC_ATTR_PAD,
++	NL80211_CSI_REC_ATTR_SEQ,
++	NL80211_CSI_REC_ATTR_BOOTTIME_NS,
++	NL80211_CSI_REC_ATTR_RADIO_TIME,
++	NL80211_CSI_REC_ATTR_N_RX,
++	NL80211_CSI_REC_ATTR_N_TX,
++	NL80211_CSI_REC_ATTR_N_TONE,
++	NL80211_CSI_REC_ATTR_TX_ADDR,
++	NL80211_CSI_REC_ATTR_FREQ,
++	NL80211_CSI_REC_ATTR_RX_WIDTH,
++	NL80211_CSI_REC_ATTR_RATE,
++	NL80211_CSI_REC_ATTR_RSSI,
++	NL80211_CSI_REC_ATTR_TONE_INDEX,
++	NL80211_CSI_REC_ATTR_GAIN,
++	NL80211_CSI_REC_ATTR_VENDOR_HDR,
++	NL80211_CSI_REC_ATTR_DATA,
++
++	/* keep last */
++	NUM_NL80211_CSI_REC_ATTR,
++	NL80211_CSI_REC_ATTR_MAX = NUM_NL80211_CSI_REC_ATTR - 1
++};
++
++/**
++ * enum nl80211_csi_stats_attr - counters of a CSI session, all u64
++ *
++ * With no capture in flight, reported is the sum of the other four. A frame
++ * the radio did not decode is in none of them.
++ *
++ * @__NL80211_CSI_STATS_ATTR_INVALID: invalid
++ * @NL80211_CSI_STATS_ATTR_PAD: padding
++ * @NL80211_CSI_STATS_ATTR_REPORTED: captures the driver began to report
++ * @NL80211_CSI_STATS_ATTR_INCOMPLETE: a part was missing or malformed
++ * @NL80211_CSI_STATS_ATTR_NO_MEMORY: the message could not be built
++ * @NL80211_CSI_STATS_ATTR_RECEIVER_FULL: the socket had no space
++ * @NL80211_CSI_STATS_ATTR_DELIVERED: accepted by the socket
++ * @NUM_NL80211_CSI_STATS_ATTR: internal
++ * @NL80211_CSI_STATS_ATTR_MAX: highest attribute
++ */
++enum nl80211_csi_stats_attr {
++	__NL80211_CSI_STATS_ATTR_INVALID,
++
++	NL80211_CSI_STATS_ATTR_PAD,
++	NL80211_CSI_STATS_ATTR_REPORTED,
++	NL80211_CSI_STATS_ATTR_INCOMPLETE,
++	NL80211_CSI_STATS_ATTR_NO_MEMORY,
++	NL80211_CSI_STATS_ATTR_RECEIVER_FULL,
++	NL80211_CSI_STATS_ATTR_DELIVERED,
++
++	/* keep last */
++	NUM_NL80211_CSI_STATS_ATTR,
++	NL80211_CSI_STATS_ATTR_MAX = NUM_NL80211_CSI_STATS_ATTR - 1
++};
++
+ #endif /* __LINUX_NL80211_H */
+diff --git a/net/mac80211/cfg.c b/net/mac80211/cfg.c
+index b85375c..6a6d7bb 100644
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -5036,6 +5036,20 @@ ieee80211_abort_pmsr(struct wiphy *wiphy, struct wireless_dev *dev,
+ 	return drv_abort_pmsr(local, sdata, request);
+ }
+ 
++static int
++ieee80211_start_csi(struct wiphy *wiphy,
++		    const struct cfg80211_csi_request *request)
++{
++	return drv_start_csi(wiphy_priv(wiphy), request);
++}
++
++static void
++ieee80211_abort_csi(struct wiphy *wiphy,
++		    const struct cfg80211_csi_request *request)
++{
++	drv_abort_csi(wiphy_priv(wiphy), request);
++}
++
+ static int ieee80211_set_tid_config(struct wiphy *wiphy,
+ 				    struct net_device *dev,
+ 				    struct cfg80211_tid_config *tid_conf)
+@@ -5653,6 +5667,8 @@ const struct cfg80211_ops mac80211_config_ops = {
+ 	.get_ftm_responder_stats = ieee80211_get_ftm_responder_stats,
+ 	.start_pmsr = ieee80211_start_pmsr,
+ 	.abort_pmsr = ieee80211_abort_pmsr,
++	.start_csi = ieee80211_start_csi,
++	.abort_csi = ieee80211_abort_csi,
+ 	.probe_mesh_link = ieee80211_probe_mesh_link,
+ 	.set_tid_config = ieee80211_set_tid_config,
+ 	.reset_tid_config = ieee80211_reset_tid_config,
+diff --git a/net/mac80211/driver-ops.h b/net/mac80211/driver-ops.h
+index 51bf3c7..a0a02c7 100644
+--- a/net/mac80211/driver-ops.h
++++ b/net/mac80211/driver-ops.h
+@@ -1468,6 +1468,24 @@ static inline void drv_abort_pmsr(struct ieee80211_local *local,
+ 	trace_drv_return_void(local);
+ }
+ 
++static inline int drv_start_csi(struct ieee80211_local *local,
++				const struct cfg80211_csi_request *request)
++{
++	might_sleep();
++	lockdep_assert_wiphy(local->hw.wiphy);
++	if (!local->ops->start_csi || !local->ops->abort_csi)
++		return -EOPNOTSUPP;
++	return local->ops->start_csi(&local->hw, request);
++}
++
++static inline void drv_abort_csi(struct ieee80211_local *local,
++				 const struct cfg80211_csi_request *request)
++{
++	might_sleep();
++	lockdep_assert_wiphy(local->hw.wiphy);
++	local->ops->abort_csi(&local->hw, request);
++}
++
+ static inline int drv_start_nan(struct ieee80211_local *local,
+ 				struct ieee80211_sub_if_data *sdata,
+ 				struct cfg80211_nan_conf *conf)
+diff --git a/net/wireless/Makefile b/net/wireless/Makefile
+index 62a83fa..1db86f0 100644
+--- a/net/wireless/Makefile
++++ b/net/wireless/Makefile
+@@ -8,7 +8,7 @@ obj-$(CONFIG_WEXT_PRIV) += wext-priv.o
+ 
+ cfg80211-y += core.o sysfs.o radiotap.o util.o reg.o scan.o nl80211.o
+ cfg80211-y += mlme.o ibss.o sme.o chan.o ethtool.o mesh.o ap.o trace.o ocb.o
+-cfg80211-y += pmsr.o
++cfg80211-y += pmsr.o csi.o
+ cfg80211-$(CONFIG_OF) += of.o
+ cfg80211-$(CONFIG_CFG80211_DEBUGFS) += debugfs.o
+ cfg80211-$(CONFIG_CFG80211_WEXT) += wext-compat.o wext-sme.o
+diff --git a/net/wireless/core.c b/net/wireless/core.c
+index 28ca429..91c2021 100644
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -528,6 +528,8 @@ struct wiphy *wiphy_new_nm(const struct cfg80211_ops *ops, int sizeof_priv,
+ 	INIT_LIST_HEAD(&rdev->beacon_registrations);
+ 	spin_lock_init(&rdev->beacon_registrations_lock);
+ 	spin_lock_init(&rdev->bss_lock);
++	spin_lock_init(&rdev->csi_lock);
++	wiphy_work_init(&rdev->csi_end_wk, cfg80211_csi_end_wk);
+ 	INIT_LIST_HEAD(&rdev->bss_list);
+ 	INIT_LIST_HEAD(&rdev->sched_scan_req_list);
+ 	wiphy_work_init(&rdev->scan_done_wk, __cfg80211_scan_done);
+@@ -765,6 +767,10 @@ int wiphy_register(struct wiphy *wiphy)
+ 	if (WARN_ON(wiphy->interface_modes & BIT(NL80211_IFTYPE_WDS)))
+ 		return -EINVAL;
+ 
++	res = cfg80211_csi_check_capa(wiphy);
++	if (res)
++		return res;
++
+ 	if (WARN_ON(wiphy->pmsr_capa && !wiphy->pmsr_capa->ftm.supported))
+ 		return -EINVAL;
+ 
+@@ -1318,6 +1324,7 @@ static void _cfg80211_unregister_wdev(struct wireless_dev *wdev,
+ 	kfree_sensitive(wdev->wext.keys);
+ 	wdev->wext.keys = NULL;
+ #endif
++	cfg80211_csi_wdev_down(wdev);
+ 	wiphy_work_cancel(wdev->wiphy, &wdev->cqm_rssi_work);
+ 	/* deleted from the list, so can't be found from nl80211 any more */
+ 	cqm_config = rcu_access_pointer(wdev->cqm_config);
+@@ -1378,6 +1385,7 @@ void cfg80211_leave(struct cfg80211_registered_device *rdev,
+ 	lockdep_assert_held(&rdev->wiphy.mtx);
+ 
+ 	cfg80211_pmsr_wdev_down(wdev);
++	cfg80211_csi_wdev_down(wdev);
+ 
+ 	cfg80211_stop_radar_detection(wdev);
+ 	cfg80211_stop_background_radar_detection(wdev);
+diff --git a/net/wireless/core.h b/net/wireless/core.h
+index 6ac57b7..2277210 100644
+--- a/net/wireless/core.h
++++ b/net/wireless/core.h
+@@ -101,6 +101,14 @@ struct cfg80211_registered_device {
+ 
+ 	struct cfg80211_coalesce *coalesce;
+ 
++	/*
++	 * CSI session: set and cleared with the wiphy mutex and csi_lock held,
++	 * so either is enough to read it. csi_lock also protects its counters.
++	 */
++	struct cfg80211_csi_session *csi;
++	spinlock_t csi_lock;
++	struct wiphy_work csi_end_wk;
++
+ 	struct work_struct destroy_work;
+ 	struct wiphy_work sched_scan_stop_wk;
+ 	struct work_struct sched_scan_res_wk;
+@@ -571,6 +579,11 @@ void cfg80211_release_pmsr(struct wireless_dev *wdev, u32 portid);
+ void cfg80211_pmsr_wdev_down(struct wireless_dev *wdev);
+ void cfg80211_pmsr_free_wk(struct work_struct *work);
+ 
++int cfg80211_csi_check_capa(struct wiphy *wiphy);
++void cfg80211_release_csi(struct cfg80211_registered_device *rdev, u32 portid);
++void cfg80211_csi_wdev_down(struct wireless_dev *wdev);
++void cfg80211_csi_end_wk(struct wiphy *wiphy, struct wiphy_work *work);
++
+ void cfg80211_remove_link(struct wireless_dev *wdev, unsigned int link_id);
+ void cfg80211_remove_links(struct wireless_dev *wdev);
+ int cfg80211_remove_virtual_intf(struct cfg80211_registered_device *rdev,
+diff --git a/net/wireless/csi.c b/net/wireless/csi.c
+new file mode 100644
+index 0000000..8ef009d
+--- /dev/null
++++ b/net/wireless/csi.c
+@@ -0,0 +1,570 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Channel state information (CSI) sessions
++ *
++ * A session belongs to the netlink socket that started it, as a peer
++ * measurement does (pmsr.c). It adds what a continuous stream needs: every
++ * capture the driver starts to report gets a number before anything can fail,
++ * and ends in exactly one counter, so a reader knows what it did not get.
++ *
++ * A radio has one CSI engine, so the session belongs to the wiphy. The
++ * interface that started it only decides when it must end. Drivers report
++ * against the wiphy: a mac80211 driver does not know a monitor interface.
++ */
++#include <linux/etherdevice.h>
++#include <linux/slab.h>
++#include <net/cfg80211.h>
++#include "core.h"
++#include "nl80211.h"
++#include "rdev-ops.h"
++
++struct cfg80211_csi_session {
++	struct wireless_dev *wdev;
++	u32 nl_portid;
++	bool ended;
++	struct cfg80211_csi_stats stats;
++	/* keep last, has a flexible array */
++	struct cfg80211_csi_request req;
++};
++
++int cfg80211_csi_check_capa(struct wiphy *wiphy)
++{
++	const struct cfg80211_csi_capabilities *capa = wiphy->csi_capa;
++
++	if (!capa)
++		return 0;
++
++	if (WARN_ON(!capa->triggers ||
++		    capa->triggers & ~(BIT(NUM_NL80211_CSI_TRIGGERS) - 1)))
++		return -EINVAL;
++	if (WARN_ON(!capa->max_rx_chains || !capa->max_tx_streams))
++		return -EINVAL;
++	/* a peer trigger without room for a peer could never fire */
++	if (WARN_ON(capa->triggers & BIT(NL80211_CSI_TRIGGER_PEER_ACK) &&
++		    !capa->max_addrs))
++		return -EINVAL;
++
++	return 0;
++}
++
++int nl80211_send_csi_capa(struct cfg80211_registered_device *rdev,
++			  struct sk_buff *msg)
++{
++	const struct cfg80211_csi_capabilities *capa = rdev->wiphy.csi_capa;
++	struct nlattr *nest;
++
++	if (!capa)
++		return 0;
++
++	/* the caller does genlmsg_cancel() if we fail */
++	nest = nla_nest_start(msg, NL80211_ATTR_CSI_CAPA);
++	if (!nest)
++		return -ENOBUFS;
++
++	if (nla_put_u32(msg, NL80211_CSI_CAPA_ATTR_TRIGGERS, capa->triggers) ||
++	    nla_put_u32(msg, NL80211_CSI_CAPA_ATTR_FORMAT, capa->format) ||
++	    nla_put_u32(msg, NL80211_CSI_CAPA_ATTR_MAX_WIDTH,
++			capa->max_width) ||
++	    nla_put_u8(msg, NL80211_CSI_CAPA_ATTR_MAX_RX_CHAINS,
++		       capa->max_rx_chains) ||
++	    nla_put_u8(msg, NL80211_CSI_CAPA_ATTR_MAX_TX_STREAMS,
++		       capa->max_tx_streams) ||
++	    nla_put_u32(msg, NL80211_CSI_CAPA_ATTR_MAX_ADDRS,
++			capa->max_addrs))
++		return -ENOBUFS;
++
++	if (capa->min_interval &&
++	    nla_put_flag(msg, NL80211_CSI_CAPA_ATTR_MIN_INTERVAL))
++		return -ENOBUFS;
++
++	if (capa->clock_khz &&
++	    (nla_put_u32(msg, NL80211_CSI_CAPA_ATTR_CLOCK_KHZ,
++			 capa->clock_khz) ||
++	     nla_put_u8(msg, NL80211_CSI_CAPA_ATTR_CLOCK_BITS,
++			capa->clock_bits)))
++		return -ENOBUFS;
++
++	nla_nest_end(msg, nest);
++	return 0;
++}
++
++static int nl80211_csi_put_stats(struct sk_buff *msg,
++				 const struct cfg80211_csi_stats *stats)
++{
++	struct nlattr *nest = nla_nest_start(msg, NL80211_ATTR_CSI_STATS);
++
++	if (!nest)
++		return -ENOBUFS;
++
++#define PUT_STAT(attr, memb)						\
++	do {								\
++		if (nla_put_u64_64bit(msg, NL80211_CSI_STATS_ATTR_##attr,\
++				      stats->memb,			\
++				      NL80211_CSI_STATS_ATTR_PAD))	\
++			return -ENOBUFS;				\
++	} while (0)
++	PUT_STAT(REPORTED, reported);
++	PUT_STAT(INCOMPLETE, incomplete);
++	PUT_STAT(NO_MEMORY, no_memory);
++	PUT_STAT(RECEIVER_FULL, receiver_full);
++	PUT_STAT(DELIVERED, delivered);
++#undef PUT_STAT
++
++	nla_nest_end(msg, nest);
++	return 0;
++}
++
++static int nl80211_csi_put_ids(struct sk_buff *msg,
++			       struct cfg80211_registered_device *rdev,
++			       int ifindex, u64 cookie)
++{
++	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
++	    nla_put_u32(msg, NL80211_ATTR_IFINDEX, ifindex) ||
++	    nla_put_u64_64bit(msg, NL80211_ATTR_COOKIE, cookie,
++			      NL80211_ATTR_PAD))
++		return -ENOBUFS;
++	return 0;
++}
++
++int nl80211_csi_start(struct sk_buff *skb, struct genl_info *info)
++{
++	struct cfg80211_registered_device *rdev = info->user_ptr[0];
++	struct net_device *dev = info->user_ptr[1];
++	struct wireless_dev *wdev = dev->ieee80211_ptr;
++	const struct cfg80211_csi_capabilities *capa = rdev->wiphy.csi_capa;
++	struct nlattr *tb[NL80211_CSI_REQ_ATTR_MAX + 1] = {};
++	struct cfg80211_csi_session *csi;
++	unsigned int n_addrs = 0;
++	struct nlattr *addr;
++	int err, rem;
++
++	if (!capa || !rdev->ops->start_csi || !rdev->ops->abort_csi)
++		return -EOPNOTSUPP;
++
++	if (GENL_REQ_ATTR_CHECK(info, NL80211_ATTR_CSI_REQ))
++		return -EINVAL;
++
++	/* validated already, by the nested policy */
++	err = nla_parse_nested(tb, NL80211_CSI_REQ_ATTR_MAX,
++			       info->attrs[NL80211_ATTR_CSI_REQ],
++			       nl80211_csi_req_policy, info->extack);
++	if (err)
++		return err;
++
++	if (!tb[NL80211_CSI_REQ_ATTR_TRIGGER]) {
++		NL_SET_ERR_MSG(info->extack, "CSI: a trigger is required");
++		return -EINVAL;
++	}
++
++	if (rdev->csi) {
++		NL_SET_ERR_MSG(info->extack,
++			       "CSI: the radio already has a session");
++		return -EBUSY;
++	}
++
++	if (tb[NL80211_CSI_REQ_ATTR_ADDRS]) {
++		nla_for_each_nested(addr, tb[NL80211_CSI_REQ_ATTR_ADDRS], rem) {
++			if (nla_len(addr) != ETH_ALEN) {
++				NL_SET_ERR_MSG_ATTR(info->extack, addr,
++						    "CSI: not a MAC address");
++				return -EINVAL;
++			}
++			n_addrs++;
++		}
++	}
++
++	if (n_addrs > capa->max_addrs) {
++		NL_SET_ERR_MSG_ATTR(info->extack,
++				    tb[NL80211_CSI_REQ_ATTR_ADDRS],
++				    "CSI: more addresses than the radio can filter");
++		return -EOPNOTSUPP;
++	}
++
++	csi = kzalloc(struct_size(csi, req.addrs, n_addrs), GFP_KERNEL);
++	if (!csi)
++		return -ENOMEM;
++
++	csi->req.n_addrs = n_addrs;
++	csi->req.trigger = nla_get_u32(tb[NL80211_CSI_REQ_ATTR_TRIGGER]);
++	if (!(capa->triggers & BIT(csi->req.trigger))) {
++		NL_SET_ERR_MSG_ATTR(info->extack,
++				    tb[NL80211_CSI_REQ_ATTR_TRIGGER],
++				    "CSI: the radio does not have this trigger");
++		err = -EOPNOTSUPP;
++		goto free;
++	}
++	if (csi->req.trigger == NL80211_CSI_TRIGGER_PEER_ACK && !n_addrs) {
++		NL_SET_ERR_MSG(info->extack,
++			       "CSI: this trigger needs peer addresses");
++		err = -EINVAL;
++		goto free;
++	}
++
++	if (tb[NL80211_CSI_REQ_ATTR_MIN_INTERVAL]) {
++		if (!capa->min_interval) {
++			NL_SET_ERR_MSG_ATTR(info->extack,
++					    tb[NL80211_CSI_REQ_ATTR_MIN_INTERVAL],
++					    "CSI: the radio cannot limit the rate");
++			err = -EOPNOTSUPP;
++			goto free;
++		}
++		csi->req.min_interval_us =
++			nla_get_u32(tb[NL80211_CSI_REQ_ATTR_MIN_INTERVAL]);
++	}
++
++	n_addrs = 0;
++	if (tb[NL80211_CSI_REQ_ATTR_ADDRS])
++		nla_for_each_nested(addr, tb[NL80211_CSI_REQ_ATTR_ADDRS], rem)
++			ether_addr_copy(csi->req.addrs[n_addrs++].addr,
++					nla_data(addr));
++
++	csi->req.cookie = cfg80211_assign_cookie(rdev);
++	csi->nl_portid = info->snd_portid;
++	csi->wdev = wdev;
++
++	/* visible first: the radio may report before start_csi() returns */
++	spin_lock_bh(&rdev->csi_lock);
++	rdev->csi = csi;
++	spin_unlock_bh(&rdev->csi_lock);
++
++	err = rdev_start_csi(rdev, &csi->req);
++	if (err) {
++		spin_lock_bh(&rdev->csi_lock);
++		rdev->csi = NULL;
++		spin_unlock_bh(&rdev->csi_lock);
++		goto free;
++	}
++
++	nl_set_extack_cookie_u64(info->extack, csi->req.cookie);
++	return 0;
++free:
++	kfree(csi);
++	return err;
++}
++
++int nl80211_csi_stats(struct sk_buff *skb, struct genl_info *info)
++{
++	struct cfg80211_registered_device *rdev = info->user_ptr[0];
++	struct cfg80211_csi_stats stats;
++	struct sk_buff *msg;
++	int ifindex;
++	u64 cookie;
++	void *hdr;
++
++	spin_lock_bh(&rdev->csi_lock);
++	if (!rdev->csi) {
++		spin_unlock_bh(&rdev->csi_lock);
++		return -ENOENT;
++	}
++	stats = rdev->csi->stats;
++	cookie = rdev->csi->req.cookie;
++	ifindex = rdev->csi->wdev->netdev->ifindex;
++	spin_unlock_bh(&rdev->csi_lock);
++
++	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!msg)
++		return -ENOMEM;
++
++	hdr = nl80211hdr_put(msg, info->snd_portid, info->snd_seq, 0,
++			     NL80211_CMD_CSI_STATS);
++	if (!hdr || nl80211_csi_put_ids(msg, rdev, ifindex, cookie) ||
++	    nl80211_csi_put_stats(msg, &stats)) {
++		nlmsg_free(msg);
++		return -ENOBUFS;
++	}
++
++	genlmsg_end(msg, hdr);
++	return genlmsg_reply(msg, info);
++}
++
++bool cfg80211_csi_begin(struct wiphy *wiphy, struct cfg80211_csi_token *token)
++{
++	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
++	bool active = false;
++
++	spin_lock_bh(&rdev->csi_lock);
++	if (rdev->csi && rdev->csi->nl_portid && !rdev->csi->ended) {
++		token->cookie = rdev->csi->req.cookie;
++		token->seq = rdev->csi->stats.reported++;
++		token->boottime_ns = ktime_get_boottime_ns();
++		active = true;
++	}
++	spin_unlock_bh(&rdev->csi_lock);
++
++	return active;
++}
++EXPORT_SYMBOL_GPL(cfg80211_csi_begin);
++
++/* Count the end of one capture, unless its session is already gone. */
++static void cfg80211_csi_count(struct cfg80211_registered_device *rdev,
++			       const struct cfg80211_csi_token *token,
++			       size_t counter)
++{
++	spin_lock_bh(&rdev->csi_lock);
++	if (rdev->csi && rdev->csi->req.cookie == token->cookie)
++		(*(u64 *)((u8 *)&rdev->csi->stats + counter))++;
++	spin_unlock_bh(&rdev->csi_lock);
++}
++
++#define CSI_COUNT(rdev, token, memb) \
++	cfg80211_csi_count(rdev, token, offsetof(struct cfg80211_csi_stats, memb))
++
++void cfg80211_csi_drop(struct wiphy *wiphy,
++		       const struct cfg80211_csi_token *token,
++		       enum cfg80211_csi_drop_reason reason)
++{
++	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
++
++	switch (reason) {
++	case CFG80211_CSI_DROP_INCOMPLETE:
++		CSI_COUNT(rdev, token, incomplete);
++		break;
++	case CFG80211_CSI_DROP_NO_MEMORY:
++		CSI_COUNT(rdev, token, no_memory);
++		break;
++	}
++}
++EXPORT_SYMBOL_GPL(cfg80211_csi_drop);
++
++/*
++ * A record whose length does not fit its own dimensions looks valid to a
++ * reader that trusts it. No driver bug may pass one on.
++ */
++static bool cfg80211_csi_record_valid(const struct wiphy *wiphy,
++				      const struct cfg80211_csi_record *rec)
++{
++	size_t samples = (size_t)rec->n_tone * rec->n_rx * rec->n_tx;
++
++	if (!samples || !rec->data)
++		return false;
++
++	/* one netlink attribute holds less than 64 KiB */
++	if (rec->data_len > U16_MAX - NLA_HDRLEN ||
++	    rec->vendor_hdr_len > U16_MAX - NLA_HDRLEN)
++		return false;
++
++	switch (wiphy->csi_capa->format) {
++	case NL80211_CSI_FORMAT_S16_IQ_LE:
++	case NL80211_CSI_FORMAT_S16_QI_LE:
++		return rec->data_len == samples * 2 * sizeof(__le16);
++	default:
++		return false;
++	}
++}
++
++static int nl80211_csi_put_record(struct sk_buff *msg,
++				  const struct cfg80211_csi_token *token,
++				  const struct cfg80211_csi_record *rec)
++{
++	struct nlattr *nest, *rssi;
++	struct rate_info rate;
++	int i;
++
++	nest = nla_nest_start(msg, NL80211_ATTR_CSI_RECORD);
++	if (!nest)
++		return -ENOBUFS;
++
++	if (nla_put_u64_64bit(msg, NL80211_CSI_REC_ATTR_SEQ, token->seq,
++			      NL80211_CSI_REC_ATTR_PAD) ||
++	    nla_put_u64_64bit(msg, NL80211_CSI_REC_ATTR_BOOTTIME_NS,
++			      token->boottime_ns, NL80211_CSI_REC_ATTR_PAD) ||
++	    nla_put_u8(msg, NL80211_CSI_REC_ATTR_N_RX, rec->n_rx) ||
++	    nla_put_u8(msg, NL80211_CSI_REC_ATTR_N_TX, rec->n_tx) ||
++	    nla_put_u16(msg, NL80211_CSI_REC_ATTR_N_TONE, rec->n_tone))
++		return -ENOBUFS;
++
++	/* everything below is absent when the radio did not say it */
++	if (rec->valid & CFG80211_CSI_VALID_RADIO_TIME &&
++	    nla_put_u64_64bit(msg, NL80211_CSI_REC_ATTR_RADIO_TIME,
++			      rec->radio_time, NL80211_CSI_REC_ATTR_PAD))
++		return -ENOBUFS;
++	if (rec->valid & CFG80211_CSI_VALID_TX_ADDR &&
++	    nla_put(msg, NL80211_CSI_REC_ATTR_TX_ADDR, ETH_ALEN, rec->tx_addr))
++		return -ENOBUFS;
++	if (rec->valid & CFG80211_CSI_VALID_FREQ &&
++	    nla_put_u32(msg, NL80211_CSI_REC_ATTR_FREQ, rec->freq))
++		return -ENOBUFS;
++	if (rec->valid & CFG80211_CSI_VALID_RX_WIDTH &&
++	    nla_put_u32(msg, NL80211_CSI_REC_ATTR_RX_WIDTH, rec->rx_width))
++		return -ENOBUFS;
++	if (rec->valid & CFG80211_CSI_VALID_RATE) {
++		rate = rec->rate;
++		if (!nl80211_put_sta_rate(msg, &rate,
++					  NL80211_CSI_REC_ATTR_RATE))
++			return -ENOBUFS;
++	}
++
++	if (rec->rssi_chains) {
++		rssi = nla_nest_start(msg, NL80211_CSI_REC_ATTR_RSSI);
++		if (!rssi)
++			return -ENOBUFS;
++		/* type = chain + 1: type 0 is not a valid attribute */
++		for (i = 0; i < ARRAY_SIZE(rec->rssi); i++)
++			if (rec->rssi_chains & BIT(i) &&
++			    nla_put_s8(msg, i + 1, rec->rssi[i]))
++				return -ENOBUFS;
++		nla_nest_end(msg, rssi);
++	}
++
++	if (rec->tone_index &&
++	    nla_put(msg, NL80211_CSI_REC_ATTR_TONE_INDEX,
++		    rec->n_tone * sizeof(*rec->tone_index), rec->tone_index))
++		return -ENOBUFS;
++	if (rec->gain && nla_put(msg, NL80211_CSI_REC_ATTR_GAIN,
++				 rec->n_rx, rec->gain))
++		return -ENOBUFS;
++	if (rec->vendor_hdr &&
++	    nla_put(msg, NL80211_CSI_REC_ATTR_VENDOR_HDR,
++		    rec->vendor_hdr_len, rec->vendor_hdr))
++		return -ENOBUFS;
++
++	if (nla_put(msg, NL80211_CSI_REC_ATTR_DATA, rec->data_len, rec->data))
++		return -ENOBUFS;
++
++	nla_nest_end(msg, nest);
++	return 0;
++}
++
++void cfg80211_csi_deliver(struct wiphy *wiphy,
++			  const struct cfg80211_csi_token *token,
++			  const struct cfg80211_csi_record *rec, gfp_t gfp)
++{
++	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
++	struct sk_buff *msg;
++	int ifindex = 0;
++	u32 portid = 0;
++	void *hdr;
++	int err;
++
++	if (!cfg80211_csi_record_valid(wiphy, rec)) {
++		pr_warn_ratelimited("%s: CSI record refused: %zu bytes for %u tones, %u rx, %u tx\n",
++				    wiphy_name(wiphy), rec->data_len,
++				    rec->n_tone, rec->n_rx, rec->n_tx);
++		CSI_COUNT(rdev, token, incomplete);
++		return;
++	}
++
++	spin_lock_bh(&rdev->csi_lock);
++	if (rdev->csi && rdev->csi->req.cookie == token->cookie) {
++		portid = rdev->csi->nl_portid;
++		ifindex = rdev->csi->wdev->netdev->ifindex;
++	}
++	spin_unlock_bh(&rdev->csi_lock);
++	if (!portid)
++		return;
++
++	msg = nlmsg_new(512 + nla_total_size(rec->data_len) +
++			(rec->vendor_hdr ?
++			 nla_total_size(rec->vendor_hdr_len) : 0) +
++			(rec->tone_index ?
++			 nla_total_size(rec->n_tone * sizeof(s16)) : 0), gfp);
++	if (!msg) {
++		CSI_COUNT(rdev, token, no_memory);
++		return;
++	}
++
++	hdr = nl80211hdr_put(msg, 0, 0, 0, NL80211_CMD_CSI_RESULT);
++	if (!hdr || nl80211_csi_put_ids(msg, rdev, ifindex, token->cookie) ||
++	    nl80211_csi_put_record(msg, token, rec)) {
++		pr_err_ratelimited("CSI record: message didn't fit!\n");
++		nlmsg_free(msg);
++		CSI_COUNT(rdev, token, no_memory);
++		return;
++	}
++	genlmsg_end(msg, hdr);
++
++	/* also takes the message when it fails */
++	err = genlmsg_unicast(wiphy_net(wiphy), msg, portid);
++	if (err)
++		CSI_COUNT(rdev, token, receiver_full);
++	else
++		CSI_COUNT(rdev, token, delivered);
++}
++EXPORT_SYMBOL_GPL(cfg80211_csi_deliver);
++
++void cfg80211_csi_ended(struct wiphy *wiphy)
++{
++	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
++
++	spin_lock_bh(&rdev->csi_lock);
++	if (rdev->csi) {
++		rdev->csi->ended = true;
++		wiphy_work_queue(wiphy, &rdev->csi_end_wk);
++	}
++	spin_unlock_bh(&rdev->csi_lock);
++}
++EXPORT_SYMBOL_GPL(cfg80211_csi_ended);
++
++/* Tell the reader, if it still exists, that no record will follow. */
++static void nl80211_csi_send_complete(struct cfg80211_registered_device *rdev,
++				      const struct cfg80211_csi_session *csi)
++{
++	struct sk_buff *msg;
++	void *hdr;
++
++	if (!csi->nl_portid)
++		return;
++
++	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!msg)
++		return;
++
++	hdr = nl80211hdr_put(msg, 0, 0, 0, NL80211_CMD_CSI_COMPLETE);
++	if (!hdr || nl80211_csi_put_ids(msg, rdev, csi->wdev->netdev->ifindex,
++					csi->req.cookie) ||
++	    nl80211_csi_put_stats(msg, &csi->stats)) {
++		nlmsg_free(msg);
++		return;
++	}
++
++	genlmsg_end(msg, hdr);
++	genlmsg_unicast(wiphy_net(&rdev->wiphy), msg, csi->nl_portid);
++}
++
++static void cfg80211_csi_stop(struct cfg80211_registered_device *rdev)
++{
++	struct cfg80211_csi_session *csi = rdev->csi;
++
++	lockdep_assert_wiphy(&rdev->wiphy);
++
++	/* the driver stops first, so the final counters are final */
++	rdev_abort_csi(rdev, &csi->req);
++
++	spin_lock_bh(&rdev->csi_lock);
++	rdev->csi = NULL;
++	spin_unlock_bh(&rdev->csi_lock);
++
++	nl80211_csi_send_complete(rdev, csi);
++	kfree(csi);
++}
++
++void cfg80211_csi_end_wk(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
++
++	/*
++	 * Queued for a session that may be gone, with a new one in its place.
++	 * Only a session that really ended is stopped.
++	 */
++	if (rdev->csi && (rdev->csi->ended || !rdev->csi->nl_portid))
++		cfg80211_csi_stop(rdev);
++}
++
++void cfg80211_csi_wdev_down(struct wireless_dev *wdev)
++{
++	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
++
++	if (rdev->csi && rdev->csi->wdev == wdev)
++		cfg80211_csi_stop(rdev);
++}
++
++/* The socket is closed: called in atomic context, so the work does the rest. */
++void cfg80211_release_csi(struct cfg80211_registered_device *rdev, u32 portid)
++{
++	spin_lock_bh(&rdev->csi_lock);
++	if (rdev->csi && rdev->csi->nl_portid == portid) {
++		rdev->csi->nl_portid = 0;
++		wiphy_work_queue(&rdev->wiphy, &rdev->csi_end_wk);
++	}
++	spin_unlock_bh(&rdev->csi_lock);
++}
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index b94231c..2ece3b3 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -405,6 +405,14 @@ nl80211_pmsr_attr_policy[NL80211_PMSR_ATTR_MAX + 1] = {
+ 		NLA_POLICY_NESTED_ARRAY(nl80211_pmsr_peer_attr_policy),
+ };
+ 
++const struct nla_policy
++nl80211_csi_req_policy[NL80211_CSI_REQ_ATTR_MAX + 1] = {
++	[NL80211_CSI_REQ_ATTR_TRIGGER] =
++		NLA_POLICY_MAX(NLA_U32, NUM_NL80211_CSI_TRIGGERS - 1),
++	[NL80211_CSI_REQ_ATTR_ADDRS] = { .type = NLA_NESTED },
++	[NL80211_CSI_REQ_ATTR_MIN_INTERVAL] = NLA_POLICY_MIN(NLA_U32, 1),
++};
++
+ static const struct nla_policy
+ he_obss_pd_policy[NL80211_HE_OBSS_PD_ATTR_MAX + 1] = {
+ 	[NL80211_HE_OBSS_PD_ATTR_MIN_OFFSET] =
+@@ -946,6 +954,10 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
+ 	[NL80211_ATTR_UHR_CAPABILITY] =
+ 		NLA_POLICY_VALIDATE_FN(NLA_BINARY, validate_uhr_capa, 255),
+ 	[NL80211_ATTR_DISABLE_UHR] = { .type = NLA_FLAG },
++	[NL80211_ATTR_CSI_CAPA] = { .type = NLA_REJECT },
++	[NL80211_ATTR_CSI_REQ] = NLA_POLICY_NESTED(nl80211_csi_req_policy),
++	[NL80211_ATTR_CSI_RECORD] = { .type = NLA_REJECT },
++	[NL80211_ATTR_CSI_STATS] = { .type = NLA_REJECT },
+ };
+ 
+ /* policy for the key attributes */
+@@ -3349,6 +3361,12 @@ static int nl80211_send_wiphy(struct cfg80211_registered_device *rdev,
+ 		if (nl80211_put_nan_capa(&rdev->wiphy, msg))
+ 			goto nla_put_failure;
+ 
++		state->split_start++;
++		break;
++	case 19:
++		if (nl80211_send_csi_capa(rdev, msg))
++			goto nla_put_failure;
++
+ 		/* done */
+ 		state->split_start = 0;
+ 		break;
+@@ -19053,6 +19071,18 @@ static const struct genl_small_ops nl80211_small_ops[] = {
+ 		.flags = GENL_UNS_ADMIN_PERM,
+ 		.internal_flags = IFLAGS(NL80211_FLAG_NEED_WDEV_UP),
+ 	},
++	{
++		.cmd = NL80211_CMD_CSI_START,
++		.doit = nl80211_csi_start,
++		.flags = GENL_UNS_ADMIN_PERM,
++		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP),
++	},
++	{
++		.cmd = NL80211_CMD_CSI_STATS,
++		.doit = nl80211_csi_stats,
++		.flags = GENL_UNS_ADMIN_PERM,
++		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP),
++	},
+ 	{
+ 		.cmd = NL80211_CMD_NOTIFY_RADAR,
+ 		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+@@ -21643,6 +21673,8 @@ static int nl80211_netlink_notify(struct notifier_block * nb,
+ 			cfg80211_release_pmsr(wdev, notify->portid);
+ 		}
+ 
++		cfg80211_release_csi(rdev, notify->portid);
++
+ 		spin_lock_bh(&rdev->beacon_registrations_lock);
+ 		list_for_each_entry_safe(reg, tmp, &rdev->beacon_registrations,
+ 					 list) {
+diff --git a/net/wireless/nl80211.h b/net/wireless/nl80211.h
+index 5e25782..bda5535 100644
+--- a/net/wireless/nl80211.h
++++ b/net/wireless/nl80211.h
+@@ -124,6 +124,13 @@ void cfg80211_free_coalesce(struct cfg80211_coalesce *coalesce);
+ /* peer measurement */
+ int nl80211_pmsr_start(struct sk_buff *skb, struct genl_info *info);
+ 
++extern const struct nla_policy
++nl80211_csi_req_policy[NL80211_CSI_REQ_ATTR_MAX + 1];
++int nl80211_csi_start(struct sk_buff *skb, struct genl_info *info);
++int nl80211_csi_stats(struct sk_buff *skb, struct genl_info *info);
++int nl80211_send_csi_capa(struct cfg80211_registered_device *rdev,
++			  struct sk_buff *msg);
++
+ void nl80211_mlo_reconf_add_done(struct net_device *dev,
+ 				 struct cfg80211_mlo_reconf_done_data *data);
+ 
+diff --git a/net/wireless/rdev-ops.h b/net/wireless/rdev-ops.h
+index ac6884b..bba2885 100644
+--- a/net/wireless/rdev-ops.h
++++ b/net/wireless/rdev-ops.h
+@@ -1337,6 +1337,20 @@ rdev_abort_pmsr(struct cfg80211_registered_device *rdev,
+ 	trace_rdev_return_void(&rdev->wiphy);
+ }
+ 
++static inline int
++rdev_start_csi(struct cfg80211_registered_device *rdev,
++	       const struct cfg80211_csi_request *request)
++{
++	return rdev->ops->start_csi(&rdev->wiphy, request);
++}
++
++static inline void
++rdev_abort_csi(struct cfg80211_registered_device *rdev,
++	       const struct cfg80211_csi_request *request)
++{
++	rdev->ops->abort_csi(&rdev->wiphy, request);
++}
++
+ static inline int rdev_update_owe_info(struct cfg80211_registered_device *rdev,
+ 				       struct net_device *dev,
+ 				       struct cfg80211_update_owe_info *oweinfo)

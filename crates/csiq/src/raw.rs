@@ -267,12 +267,23 @@ pub fn parse_record_opts(
     if csi.len() % 2 != 0 {
         return Err(CsiqError::Malformed("odd CSI byte length"));
     }
+    // A cut payload would reshape into a wrong matrix without any error. An
+    // empty one is a known kind of record (`empty_records`) and stays. A longer
+    // one stays too: no reader indexes past the shape in the header.
+    let shape = usize::from(ntone) * usize::from(nrx) * usize::from(ntx) * 4;
+    if !csi.is_empty() && csi.len() < shape {
+        return Err(CsiqError::Malformed(
+            "CSI payload shorter than tones x chains x streams",
+        ));
+    }
     let iq: Vec<i16> = csi
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]))
         .collect();
 
     Ok(CsiRecord {
+        radio: crate::record::Radio::Intel,
+        tones: None,
         ftm: le_u32(hdr, off::FTM),
         us: le_u32(hdr, off::US),
         unix_ts_ns,
@@ -303,6 +314,7 @@ pub struct RawReader<R: Read> {
     inner: R,
     width: Width,
     keep_vendor_hdr: bool,
+    skipped: u64,
 }
 
 impl<R: Read> RawReader<R> {
@@ -313,7 +325,13 @@ impl<R: Read> RawReader<R> {
             inner,
             width,
             keep_vendor_hdr: false,
+            skipped: 0,
         }
+    }
+
+    /// Records left out because their header and payload did not agree.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// Keep the 272-byte driver header verbatim on every record it yields.
@@ -327,7 +345,22 @@ impl<R: Read> RawReader<R> {
     }
 
     /// Read the next record, or `Ok(None)` at clean end of stream.
+    ///
+    /// A record that is malformed inside intact framing is skipped and counted
+    /// in [`RawReader::skipped`]: the next one is still readable, and one bad
+    /// record must not cost the rest of a capture. Broken framing is an error.
     pub fn next_record(&mut self) -> Result<Option<CsiRecord>> {
+        loop {
+            match self.next_framed()? {
+                None => return Ok(None),
+                Some(Ok(rec)) => return Ok(Some(rec)),
+                Some(Err(_)) => self.skipped += 1,
+            }
+        }
+    }
+
+    /// The outer result is the framing, the inner one the record.
+    fn next_framed(&mut self) -> Result<Option<Result<CsiRecord>>> {
         let msg_len = match read_be_u32(&mut self.inner) {
             Ok(n) => n as usize,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -366,7 +399,7 @@ impl<R: Read> RawReader<R> {
             csi,
             self.width,
             self.keep_vendor_hdr,
-        )?))
+        )))
     }
 }
 
@@ -381,4 +414,54 @@ fn read_be_u32<R: Read>(r: &mut R) -> io::Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     Ok(u32::from_be_bytes(b))
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    fn message(ntone: u16, nrx: u8, ntx: u8, csi_len: usize) -> Vec<u8> {
+        let mut hdr = vec![0u8; HEADER_LEN];
+        hdr[off::NRX] = nrx;
+        hdr[off::NTX] = ntx;
+        hdr[off::NTONE..off::NTONE + 2].copy_from_slice(&ntone.to_le_bytes());
+        let mut body = (HEADER_LEN as u32).to_be_bytes().to_vec();
+        body.extend(&hdr);
+        body.extend((csi_len as u32).to_be_bytes());
+        body.extend(vec![1u8; csi_len]);
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn a_cut_payload_is_skipped_and_counted_and_the_stream_goes_on() {
+        let mut stream = message(52, 2, 1, 416);
+        stream.extend(message(52, 2, 1, 412));
+        stream.extend(message(56, 2, 1, 448));
+        let mut r = RawReader::new(&stream[..], Width::Ht20);
+        assert_eq!(r.next_record().unwrap().unwrap().ntone, 52);
+        assert_eq!(r.next_record().unwrap().unwrap().ntone, 56);
+        assert!(r.next_record().unwrap().is_none());
+        assert_eq!(r.skipped(), 1);
+    }
+
+    #[test]
+    fn empty_and_longer_payloads_stay() {
+        let mut stream = message(52, 2, 1, 0);
+        stream.extend(message(52, 2, 1, 420));
+        let mut r = RawReader::new(&stream[..], Width::Ht20);
+        assert!(r.next_record().unwrap().unwrap().iq.is_empty());
+        assert_eq!(r.next_record().unwrap().unwrap().iq.len(), 210);
+        assert_eq!(r.skipped(), 0);
+    }
+
+    #[test]
+    fn broken_framing_is_still_an_error() {
+        let mut stream = message(52, 2, 1, 416);
+        stream.truncate(300);
+        assert!(RawReader::new(&stream[..], Width::Ht20)
+            .next_record()
+            .is_err());
+    }
 }

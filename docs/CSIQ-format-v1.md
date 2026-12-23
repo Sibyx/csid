@@ -148,7 +148,7 @@ Each record payload is a flat sequence of fields:
 | Code | Name | Value encoding | Required |
 |---:|---|---|:---:|
 | `0x00` | *(reserved / padding)* | — | |
-| `0x01` | `FTM` | `u32` — 320 MHz baseband timestamp | ● |
+| `0x01` | `FTM` | `u32` — 320 MHz baseband timestamp | ● for Intel, see `RADIO` |
 | `0x02` | `US` | `u32` — firmware microsecond clock | |
 | `0x03` | `UNIX_TS_NS` | `u64` — host wallclock at delivery | |
 | `0x04` | `RNF` | `u32` — raw `rate_n_flags` v2 word | |
@@ -176,6 +176,8 @@ Each record payload is a flat sequence of fields:
 | `0x43` | `NODE_LOAD_M` | `u32` — 1-minute load average × 1000 | |
 | `0x44` | `NODE_NIC_TEMP_C` | `i32` — Wi-Fi NIC die temperature, **whole degrees** C | |
 | `0x45`–`0x4F` | *reserved* | further node and host state | |
+| `0x50` | `RADIO` | `u8` — radio family, absent = Intel (below) | |
+| `0x51` | `TONE_INDEX` | `u32` spacing in Hz, then `i16[ntone]` subcarrier indices (below) | |
 
 A reader **must** reject a record missing any field marked required, and
 **must** silently skip unknown type codes.
@@ -538,6 +540,45 @@ spacing = 312.5 kHz   if  ntone × 312.5 kHz ≤ bandwidth
 VHT80. The `PHY` label (`0x05`) remains authoritative when present — this rule
 is what resolves the case where it is absent.
 
+When a record carries `TONE_INDEX` (`0x51`), that field wins over this rule.
+
+### `RADIO` (`0x50`) — which radio family measured the record
+
+| Code | Family | Radio clock |
+|---:|---|---|
+| absent | Intel (iax, AX210) | `FTM`, 320 MHz |
+| 1 | MediaTek mt7915 family (`mt76`) | `US`, 1 MHz |
+
+A writer does not emit code 0. An Intel record therefore keeps the same bytes as
+before this field existed.
+
+A record of another family has no `FTM`, no `RNF` and no `SEQ`. Those fields name
+Intel hardware, and a number from another radio in them would be read at the
+wrong rate or with the wrong bits. Its `VENDOR_HDR` holds the header of that
+family, not the 272-byte Intel one.
+
+- A reader **must** accept a record without `FTM` when `RADIO` is present and not 0.
+- A reader **must not** read an absent `MONO_US` as "own transmission" when
+  `RADIO` is present and not 0. That rule is a property of the Intel driver.
+- A reader that meets an unknown code may read the matrix. It must not time the
+  record, because it does not know the clock.
+- One file holds one radio family.
+
+A reader from before 2026-12-22 rejects such a record, because `FTM` is missing.
+That is intended: an error is better than intervals that are wrong by a factor
+of 320.
+
+### `TONE_INDEX` (`0x51`) — which subcarrier each tone is
+
+The `u32` is the tone spacing in Hz. Each `i16` is the index of one tone, counted
+from the centre of the measured band in steps of that spacing. The list has
+exactly `NTONE` entries, in the order of the matrix, and it is ascending. Tones
+that carry no signal are left out of the matrix and of the list. A reader **must**
+reject a record whose list has another length.
+
+The field is absent when the writer does not know the tones. Intel captures do
+not carry it.
+
 ### Modulation codes (`0x05`)
 
 | Code | Modulation |
@@ -653,6 +694,11 @@ stamped in the RF plane before any host software runs, so it is immune to
 scheduling jitter (measured host delivery jitter: p50 19 µs, p95 57 µs,
 p99.9 5.4 ms). `UNIX_TS_NS` is NTP-disciplined and therefore comparable across
 nodes; `FTM` is not, because each radio's clock is free-running.
+
+This rule is for Intel captures. A MediaTek record (`RADIO` = 1) has no `FTM`, and
+`US` takes its place at 1 MHz. The same unwrap rule applies, with a wrap every
+71.6 min. `csiq` gives the right pair as `radio_clock()` (Rust) and
+`Clock.radio_seconds()` (Python).
 
 Because `FTM` wraps every ~13.4 s, readers must unwrap it. Records arrive in
 order, so a value lower than its predecessor implies exactly one wrap. Both

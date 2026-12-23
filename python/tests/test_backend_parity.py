@@ -70,6 +70,9 @@ def _fixture(tmp_path) -> str:
             # The -127 sentinel, and a chain that did measure.
             record(ftm=3, rssi=(-60, csiq.RSSI_NO_MEASUREMENT), mono_us=5,
                    ntone=4, nrx=2, ntx=1),
+            # Another radio family: no FTM, and named tones.
+            record(omit=("ftm",), radio=1, us=77, tones=(312_500, [-2, -1, 1, 2]),
+                   ntone=4, nrx=2, ntx=1),
         ],
         session={
             "session_id": "parity-fixture",
@@ -88,7 +91,7 @@ def test_records_are_identical_field_by_field(tmp_path):
     (py_session, py_records), (rs_session, rs_records) = _both(path)
 
     assert py_session == rs_session
-    assert len(py_records) == len(rs_records) == 3
+    assert len(py_records) == len(rs_records) == 4
     for index, (left, right) in enumerate(zip(py_records, rs_records)):
         assert left.keys() == right.keys(), f"record {index}: field set differs"
         for key in left:

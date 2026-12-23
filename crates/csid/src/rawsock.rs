@@ -6,7 +6,7 @@
 //! copies of the three details below, and the second copy would have lost one
 //! of them.
 //!
-//! ## Three details that would each silently ruin a measurement
+//! ## Four details that would each silently ruin a measurement
 //!
 //! 1. **`PACKET_OUTGOING` must be visible to the caller.** `AF_PACKET` loops
 //!    locally transmitted frames back to *other* `AF_PACKET` sockets, and the
@@ -20,6 +20,11 @@
 //! 3. **A read must time out.** The stop flag is only observed between reads,
 //!    so a blocking read on a silent channel would hold a thread past the
 //!    session's own close.
+//! 4. **A full buffer must be counted.** A packet socket that overflows drops
+//!    frames and returns no error, unlike netlink with its `ENOBUFS`. The only
+//!    trace is the socket's drop counter, so each consumer publishes
+//!    [`RxSocket::dropped`]. Until csid 0.11.0 nobody read it: a 90 s stall on
+//!    2026-12-22 lost more than half of the frames without a sign.
 
 #[cfg(target_os = "linux")]
 pub use imp::{Frame, RxSocket, FRAME_BUF, PACKET_OUTGOING};
@@ -45,6 +50,9 @@ mod imp {
         fd: libc::c_int,
         /// Whether `SO_TIMESTAMPNS` was accepted. Decided once, at open.
         pub kernel_stamps: bool,
+        /// The receive buffer the kernel granted, in its doubled bookkeeping
+        /// bytes. Zero when it could not be read.
+        pub buffer_bytes: u64,
     }
 
     impl RxSocket {
@@ -78,6 +86,7 @@ mod imp {
             let mut sock = RxSocket {
                 fd,
                 kernel_stamps: false,
+                buffer_bytes: 0,
             };
 
             let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -98,7 +107,20 @@ mod imp {
                 );
             }
 
-            sock.set_int(libc::SOL_SOCKET, libc::SO_RCVBUF, SO_RCVBUF_BYTES);
+            // Never fatal: a small buffer is a risk of loss, and loss is counted.
+            sock.buffer_bytes = crate::source::set_receive_buffer(sock.fd, SO_RCVBUF_BYTES)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "could not size the receive buffer of {what}");
+                    0
+                });
+            if sock.buffer_bytes < 2 * SO_RCVBUF_BYTES as u64 {
+                tracing::warn!(
+                    requested = SO_RCVBUF_BYTES,
+                    granted = sock.buffer_bytes / 2,
+                    "the kernel capped the receive buffer of {what} (CAP_NET_ADMIN missing?); \
+                     a stall of its thread loses frames sooner"
+                );
+            }
             let tv = libc::timeval {
                 tv_sec: RECV_TIMEOUT_MS / 1000,
                 tv_usec: (RECV_TIMEOUT_MS % 1000) * 1000,
@@ -129,6 +151,15 @@ mod imp {
                 )
             };
             rc == 0
+        }
+
+        /// Frames the kernel has dropped since the socket opened because its
+        /// buffer was full. `None` where the kernel cannot say.
+        ///
+        /// It counts every frame offered to the socket, so on a transmitting
+        /// node it includes the looped-back own frames.
+        pub fn dropped(&self) -> Option<u64> {
+            crate::source::socket_drops(self.fd)
         }
 
         /// One frame, or `None` on a timeout so the stop flag gets observed.
@@ -184,6 +215,41 @@ mod imp {
     impl Drop for RxSocket {
         fn drop(&mut self) {
             unsafe { libc::close(self.fd) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Loopback carries every sent datagram past the packet socket twice:
+        /// once as `PACKET_OUTGOING`, once as received. Both count.
+        #[test]
+        fn frames_lost_to_a_full_buffer_are_counted() {
+            let Ok(sock) = RxSocket::open("lo", "the test") else {
+                eprintln!("SKIPPED: a packet socket needs CAP_NET_RAW");
+                return;
+            };
+            crate::source::set_receive_buffer(sock.fd, 32 * 1024).unwrap();
+            assert_eq!(sock.dropped(), Some(0));
+
+            const MARK: &[u8] = b"csid-rawsock-overflow-test";
+            const SENT: u64 = 500;
+            let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            for _ in 0..SENT {
+                tx.send_to(MARK, rx.local_addr().unwrap()).unwrap();
+            }
+
+            let mut buf = vec![0u8; FRAME_BUF];
+            let mut received = 0;
+            while let Some((frame, _, _)) = sock.recv(&mut buf).unwrap() {
+                received += u64::from(frame.ends_with(MARK));
+            }
+            let lost = sock.dropped().unwrap();
+            assert!(received > 0 && lost > 0, "received {received}, lost {lost}");
+            // Other tests may use loopback too, so their losses can add.
+            assert!(received + lost >= 2 * SENT, "{received} + {lost}");
         }
     }
 }

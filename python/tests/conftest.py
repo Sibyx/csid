@@ -36,6 +36,8 @@ T_VENDOR_HDR = 0x14
 T_SENSING = 0x30
 T_NODE_TEMP_MC = 0x40
 T_NODE_NIC_TEMP_C = 0x44
+T_RADIO = 0x50
+T_TONE_INDEX = 0x51
 
 
 def tlv(type_code: int, value: bytes) -> bytes:
@@ -65,6 +67,8 @@ def record(
     us: int | None = None,
     channel: int | None = None,
     sensing: bytes | None = None,
+    radio: int | None = None,
+    tones: tuple[int, list[int]] | None = None,
     omit: Iterable[str] = (),
 ) -> bytes:
     """One framed record. ``omit`` drops a required field, to test refusal."""
@@ -110,6 +114,11 @@ def record(
         body += tlv(T_VENDOR_HDR, vendor_hdr)
     if sensing is not None:
         body += tlv(T_SENSING, sensing)
+    if radio is not None:
+        body += tlv(T_RADIO, bytes([radio]))
+    if tones is not None:
+        spacing_hz, index = tones
+        body += tlv(T_TONE_INDEX, struct.pack(f"<I{len(index)}h", spacing_hz, *index))
 
     if iq is None:
         iq = list(range(2 * ntone * nrx * ntx))

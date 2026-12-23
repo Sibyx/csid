@@ -131,6 +131,15 @@ pub struct CensusSummary {
     pub bfi_dropped: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bfi_bytes: Option<u64>,
+    /// 0.11.0: frames the kernel dropped because the census socket was full.
+    /// They are missing from every count above. On a transmitting node the
+    /// number includes looped-back own frames. Absent = not measured, before
+    /// 0.11.0 or when the census did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_lost: Option<u64>,
+    /// The receive buffer the kernel granted, in its doubled bookkeeping bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_buffer_bytes: Option<u64>,
 }
 
 /// The channel survey taken on the management radio, at open and at close.
@@ -669,6 +678,16 @@ pub struct TimesyncSummary {
     pub protected_frames: u64,
     pub unrecognised_frames: u64,
     pub malformed_log_lines: u64,
+    /// 0.11.0: frames the kernel dropped because the time-transfer socket was
+    /// full. They have no row and are not in `frames_seen`, so a capture yield
+    /// computed over the session is too high by them. On a transmitting node
+    /// the number includes looped-back own frames. Absent = not measured,
+    /// before 0.11.0 or when time transfer did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_lost: Option<u64>,
+    /// The receive buffer the kernel granted, in its doubled bookkeeping bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_buffer_bytes: Option<u64>,
 }
 
 /// The full sidecar document.

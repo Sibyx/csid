@@ -280,6 +280,8 @@ mod tests {
             bw_antsel: None,
             mono_us: Some(4),
             vendor_hdr: None,
+            radio: Default::default(),
+            tones: None,
             node: NodeState::default(),
             sensing: None,
             seq: 0,

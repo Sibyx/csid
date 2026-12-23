@@ -31,14 +31,15 @@ from any of them. It defines meaning, not a new file format: CSIQ v1
 | `rate` | modulation, MCS, streams | recommended | `0x05` |
 | `channel` | channel of the receiver | recommended | `0x0A` |
 | `vendor_hdr` | driver header, verbatim | recommended | `0x14` |
-| `tone_index` | subcarrier index of each tone | open | none |
+| `tone_index` | subcarrier index of each tone, with the spacing in Hz | recommended | `0x51` |
 | `gain` | receiver gain (AGC) | open | none |
 
 CSIQ v1 writes `channel = 0` and `unix_ts_ns = 0` where this profile says
 "absent". A reader of an imported file must treat those zeros as absent.
 
-`tone_index` and `gain` are open. The Intel header names neither field in the
-layout that these tools use. A tool that knows them must be able to say so.
+`gain` is open. The Intel header names neither `gain` nor `tone_index` in the
+layout that these tools use, so both are absent there. A tool that knows them must
+be able to say so.
 
 ## Clocks
 
@@ -47,11 +48,14 @@ layout that these tools use. A tool that knows them must be able to say so.
 | `intel_ftm` | baseband counter | 320 MHz, 32 bit, wraps every 13.42 s |
 | `intel_us` | firmware microsecond counter | 1 MHz, 32 bit, wraps every 71.6 min |
 | `intel_if_us` | firmware timer of the interface | 1 MHz, 64 bit, zero moves with the interface |
+| `mtk_us` | MediaTek firmware counter (`ts` of the CSI event) | 1 MHz, 32 bit, wraps every 71.6 min |
 | `host_realtime` | `CLOCK_REALTIME` at delivery | steps when NTP corrects it |
 | `host_monotonic` | `CLOCK_MONOTONIC` at delivery | no steps, zero at boot |
 
-A new radio adds a row here. MediaTek and Qualcomm rows are missing on purpose:
-their counters were not measured by this project.
+A new radio adds a row here. The `mtk_us` row comes from one public capture
+(GL-MT6000, below), where the counter agrees with the host clock over ten minutes.
+This project did not measure its drift. A Qualcomm row is missing on purpose,
+because nobody here measured that counter.
 
 ## Mapping of the Intel tools
 
@@ -94,9 +98,46 @@ It also has a phase per chain and a carrier-offset value, which the Intel header
 does not name. A second chip vendor therefore needs `gain` and a place for
 vendor extensions. That is the reason to agree on meaning before an encoding.
 
+## MediaTek mt7915 family
+
+The radio sends one message per receive chain and transmit stream. `csid import`
+groups the messages of one packet (same `ta` and `ts`, up to the message with
+`chain_info` bit 15) into one record. It leaves out a packet with a missing chain
+and reports the count. The record has the `RADIO` field (`0x50`) in CSIQ.
+
+| Profile | `msense-csi` file (`MTKCSI01`) | Router CSI Toolkit file |
+|---|---|---|
+| `t_radio` | `ts`, `mtk_us` | same |
+| `t_host` | `CLOCK_MONOTONIC` in the driver, mapped with clock pairs in the file | clock of the UDP receiver |
+| `tx_addr` | `ta` | same |
+| `rssi` | per receive chain, signed dBm | same |
+| `bandwidth` | `data_bw` | same |
+| `monitor_width`, `channel` | session record | absent, `--width` can name the width |
+| `tone_index` | FFT order in the file, frequency order in the record | same |
+| `rate` | absent, the event has a receive mode but no MCS | same |
+| `vendor_hdr` | 56-byte chain header, one per chain | the same header, filled from the 24-byte one |
+| Loss counters | `seq` per message, driver counters in the file | none in the file |
+
+A HE 80 MHz array has 256 places at 312.5 kHz. Place 0 and places 126 to 130 hold
+no signal, so a record has 250 tones. Other arrays are kept whole, because their
+empty places were not checked against a capture.
+
+The reader was tested on synthetic files in both layouts, and on the public
+GL-MT6000 capture ([Zenodo 10.5281/zenodo.23434789](https://doi.org/10.5281/zenodo.23434789)).
+That capture gives 7,609 complete packets and one incomplete tail. Its impulse
+response has more energy after the main tap than before it in 97 % of 761 sampled
+packets, which is consistent with the I and Q order used here.
+
 ## Conformance
 
 A reader conforms when it passes the layout tests in
 `crates/csiq/src/foreign.rs` and `crates/csiq/src/raw.rs`: same field values, no
 invented clock or channel, and an error for a broken stream. A shared set of real
 files from each tool does not exist yet.
+
+A reader must compare the length of the samples with `n_tone` × `n_rx` × `n_tx`. A
+driver can deliver a record without its tail, and such a record looks valid.
+`csiq::raw` skips it, counts it (`RawReader::skipped`), and goes on. The Python
+`read_raw` does the same (`skipped`). A record with
+no samples at all is a known kind and stays. All 303,204 records of the radio test
+on 2026-12-22 have the exact length (52 and 56 tones, 2 chains, 1 stream).

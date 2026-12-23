@@ -145,9 +145,14 @@ fn accept(hub: &Hub, bytes: &[u8]) {
 
     // The `ftm` clock wraps every ~13.42 s and the unwrapper is stateful, so it
     // lives here — the one place that sees every record in arrival order.
+    //
+    // Another radio family has another counter rate. Every view reads 320 MHz
+    // ticks, so its counter is scaled here, after the unwrap.
+    let (clock, hz) = dg.record.radio_clock().unwrap_or((0, csiq::FTM_HZ));
     let (ftm_ticks, gap, session_change) = {
         let mut st = TRACKER.lock().expect("ingest tracker poisoned");
-        st.observe(dg.session_uid, dg.seq, dg.record.ftm)
+        let (ticks, gap, changed) = st.observe(dg.session_uid, dg.seq, clock);
+        (ticks * (csiq::FTM_HZ / hz), gap, changed)
     };
     if gap > 0 {
         hub.counters.sender_gaps.fetch_add(gap, Ordering::Relaxed);

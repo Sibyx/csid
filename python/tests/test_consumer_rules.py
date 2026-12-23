@@ -156,6 +156,47 @@ def test_writer_without_mono_us_refuses_rather_than_returning_nothing(tmp_path):
         assert len(list(cap.records())) == 2
 
 
+# -- Another radio family: its clock is not FTM --------------------------------
+
+
+def test_a_mediatek_record_is_timed_on_its_own_clock(tmp_path):
+    """``us`` is the radio clock, and it wraps like any 32-bit counter.
+
+    Reading it at 320 MHz would shrink every interval by a factor of 320, so the
+    FTM accessor refuses instead of answering.
+    """
+    def rec(us: int) -> bytes:
+        return record(omit=("ftm",), radio=1, us=us, tones=(312_500, [-2, -1, 1, 2]))
+
+    path = write(tmp_path, container([rec((1 << 32) - 500_000), rec(500_000)]))
+    with Capture.open(path) as cap:
+        seconds = []
+        for r, clock in cap.clocked():
+            seconds.append(clock.radio_seconds())
+            with pytest.raises(FieldNotRecorded):
+                clock.ftm_seconds()
+        assert seconds == [0.0, 1.0]
+        assert r.radio == "mediatek"
+        assert r.tone_spacing_khz == 312.5
+        assert r.tone_index == [-2, -1, 1, 2]
+        assert not r.is_own_transmission, "MONO_US does not exist here, so its absence says nothing"
+        assert len(list(cap.received())) == 2
+        assert list(cap.own_transmissions()) == []
+        assert {"RADIO (0x50)", "TONE_INDEX (0x51)"} <= set(cap.capabilities().names)
+
+
+def test_only_a_named_radio_may_omit_ftm(tmp_path):
+    path = write(tmp_path, container([record(omit=("ftm",), us=1)]))
+    with Capture.open(path) as cap, pytest.raises(MissingRequiredField):
+        next(cap.records())
+
+
+def test_a_tone_index_must_cover_every_tone(tmp_path):
+    path = write(tmp_path, container([record(tones=(312_500, [-1, 1]), ntone=4)]))
+    with Capture.open(path) as cap, pytest.raises(csiq.CsiqError):
+        next(cap.records())
+
+
 # -- Rule 5: absent BW_ANTSEL is not 20 MHz ------------------------------------
 
 

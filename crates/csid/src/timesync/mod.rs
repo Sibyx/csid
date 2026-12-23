@@ -200,6 +200,10 @@ pub struct TimesyncCounters {
     pub not_data: AtomicU64,
     /// Socket read errors.
     pub errors: AtomicU64,
+    /// Frames the kernel dropped because the socket buffer was full, and the
+    /// buffer it granted. See [`crate::rawsock`].
+    pub socket_lost: AtomicU64,
+    pub socket_buffer_bytes: AtomicU64,
     pub first_row_ns: AtomicU64,
     pub last_row_ns: AtomicU64,
 }
@@ -224,6 +228,13 @@ impl TimesyncCounters {
             _ => &self.no_stamp,
         }
         .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publish the socket's drop counter; returns the frames lost since the
+    /// last call.
+    pub fn note_socket_lost(&self, total: Option<u64>) -> u64 {
+        let Some(total) = total else { return 0 };
+        total.saturating_sub(self.socket_lost.swap(total, Ordering::Relaxed))
     }
 
     /// `(rows, mean rate over the observed span)`.

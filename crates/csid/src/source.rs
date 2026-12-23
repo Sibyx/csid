@@ -80,6 +80,10 @@ pub struct SourceStats {
 
 #[cfg(target_os = "linux")]
 pub use linux::{open, set_country};
+/// Shared with the packet sockets of [`crate::rawsock`], which have the same
+/// two needs: a buffer the kernel does not silently cap, and a drop counter.
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{set_receive_buffer, socket_drops};
 
 #[cfg(not(target_os = "linux"))]
 pub use portable::{open, set_country};
@@ -168,7 +172,7 @@ mod linux {
     /// `SO_RCVBUFFORCE` ignores `rmem_max` and needs `CAP_NET_ADMIN`, which the
     /// `csid@` unit grants. Without it the plain option is the fallback, and
     /// the value read back says how much of the request survived.
-    pub(super) fn set_receive_buffer(fd: RawFd, want: libc::c_int) -> io::Result<u64> {
+    pub(crate) fn set_receive_buffer(fd: RawFd, want: libc::c_int) -> io::Result<u64> {
         let set = |opt: libc::c_int| unsafe {
             libc::setsockopt(
                 fd,
@@ -200,7 +204,7 @@ mod linux {
 
     /// Messages the kernel has dropped on `fd` since it was opened, or `None`
     /// where the kernel cannot say.
-    pub(super) fn socket_drops(fd: RawFd) -> Option<u64> {
+    pub(crate) fn socket_drops(fd: RawFd) -> Option<u64> {
         let mut info = [0u32; SK_MEMINFO_VARS];
         let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
         let rc = unsafe {

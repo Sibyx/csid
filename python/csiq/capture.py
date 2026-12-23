@@ -97,16 +97,25 @@ class Clock:
     Records must be pushed in file order.
     """
 
-    __slots__ = ("_unwrapper", "_first_ticks", "_ticks")
+    __slots__ = ("_unwrapper", "_first_ticks", "_ticks", "_hz")
 
     def __init__(self) -> None:
         self._unwrapper = FtmUnwrapper()
         self._first_ticks: Optional[int] = None
         self._ticks = 0
+        self._hz = FTM_HZ
 
     def push(self, rec: CsiRecord) -> int:
-        """Feed one record in file order; returns its unwrapped FTM ticks."""
-        self._ticks = self._unwrapper.push(rec.ftm)
+        """Feed one record in file order; returns the unwrapped ticks of its radio.
+
+        The counter is ``ftm`` at 320 MHz for an Intel record and ``us`` at 1 MHz
+        for a MediaTek record. One file holds one radio family.
+        """
+        clock = rec.radio_clock
+        if clock is None:
+            raise CsiqError(f"this reader does not know the clock of radio family {rec.radio!r}")
+        raw, self._hz = clock
+        self._ticks = self._unwrapper.push(raw)
         if self._first_ticks is None:
             self._first_ticks = self._ticks
         return self._ticks
@@ -114,17 +123,28 @@ class Clock:
     @property
     def ftm_ticks(self) -> int:
         """Unwrapped 320 MHz ticks for the most recently pushed record."""
+        self._require_ftm()
         return self._ticks
 
-    def ftm_seconds(self) -> float:
+    def radio_seconds(self) -> float:
         """Seconds since the first pushed record, on the radio's own clock.
 
-        Relative by construction. The FTM clock is free-running per radio, so an
-        absolute value from it means nothing outside this one capture.
+        Works for every known radio family. Relative by construction: the clock is
+        free-running per radio, so an absolute value from it means nothing outside
+        this one capture.
         """
         if self._first_ticks is None:
             return 0.0
-        return (self._ticks - self._first_ticks) / FTM_HZ
+        return (self._ticks - self._first_ticks) / self._hz
+
+    def ftm_seconds(self) -> float:
+        """:meth:`radio_seconds` of an Intel capture. An error for another radio."""
+        self._require_ftm()
+        return self.radio_seconds()
+
+    def _require_ftm(self) -> None:
+        if self._hz != FTM_HZ:
+            raise FieldNotRecorded("FTM (0x01)", "This radio has no FTM counter. Use radio_seconds().")
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +178,9 @@ class Capabilities:
     #: A ``SENSING`` (0x30) label on a probed record. Whether its ABSENCE means
     #: "not a sensing frame" is the session block's ``sensing_labels`` group, not this.
     sensing: bool = False
+    #: A ``RADIO`` (0x50) field: the capture comes from a radio other than Intel.
+    radio: bool = False
+    tone_index: bool = False
     probed: int = 0
 
     @property
@@ -173,6 +196,8 @@ class Capabilities:
             ("phy", "PHY (0x05)"),
             ("src_mac", "SRC_MAC (0x09)"),
             ("sensing", "SENSING (0x30)"),
+            ("radio", "RADIO (0x50)"),
+            ("tone_index", "TONE_INDEX (0x51)"),
         )
         return tuple(label for attr, label in mapping if getattr(self, attr))
 
@@ -303,7 +328,7 @@ class Capture:
         if self._caps is None:
             found = {k: False for k in
                      ("mono_us", "bw_antsel", "vendor_hdr", "node_state", "nic_temp",
-                      "rssi", "phy", "src_mac", "sensing")}
+                      "rssi", "phy", "src_mac", "sensing", "radio", "tone_index")}
             seen = 0
             for rec in self.records():
                 seen += 1
@@ -316,6 +341,8 @@ class Capture:
                 found["phy"] |= rec.phy is not None
                 found["src_mac"] |= rec.src_mac != b"\x00" * 6
                 found["sensing"] |= rec.sensing is not None
+                found["radio"] |= rec.radio != "intel"
+                found["tone_index"] |= rec.tone_index is not None
                 if seen >= probe or all(found.values()):
                     break
             self._caps = Capabilities(probed=seen, **found)
@@ -343,7 +370,8 @@ class Capture:
         return self.capabilities(probe=probe).mono_us
 
     def _require_mono_us(self) -> None:
-        if not self.mono_us_recorded():
+        # Another radio family has no MONO_US and no own transmissions in the file.
+        if not self.mono_us_recorded() and not self.capabilities().radio:
             version = self._session.environment.csid_version or "unknown"
             raise FieldNotRecorded(
                 "MONO_US (0x12)",
@@ -433,6 +461,8 @@ class Capture:
             for k in (
                 "ftm",
                 "ftm_seconds",
+                "radio",
+                "radio_seconds",
                 "us",
                 "unix_ts_ns",
                 "mono_us",
@@ -459,8 +489,11 @@ class Capture:
         for rec in source:
             clock.push(rec)
             rssi = list(rec.rssi) + [None, None]
-            cols["ftm"].append(rec.ftm)
-            cols["ftm_seconds"].append(clock.ftm_seconds())
+            intel = rec.radio == "intel"
+            cols["ftm"].append(rec.ftm if intel else None)
+            cols["ftm_seconds"].append(clock.ftm_seconds() if intel else None)
+            cols["radio"].append(rec.radio)
+            cols["radio_seconds"].append(clock.radio_seconds())
             cols["us"].append(rec.us)
             cols["unix_ts_ns"].append(rec.unix_ts_ns or None)
             cols["mono_us"].append(rec.mono_us)

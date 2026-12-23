@@ -412,9 +412,20 @@ pub struct CensusCounters {
     pub malformed: AtomicU64,
     pub errors: AtomicU64,
     pub rows_written: AtomicU64,
+    /// Frames the kernel dropped because the socket buffer was full, and the
+    /// buffer it granted. See [`crate::rawsock`].
+    pub socket_lost: AtomicU64,
+    pub socket_buffer_bytes: AtomicU64,
 }
 
 impl CensusCounters {
+    /// Publish the socket's drop counter; returns the frames lost since the
+    /// last call.
+    pub fn note_socket_lost(&self, total: Option<u64>) -> u64 {
+        let Some(total) = total else { return 0 };
+        total.saturating_sub(self.socket_lost.swap(total, Ordering::Relaxed))
+    }
+
     pub fn note(&self, c: &Classified) {
         match c.kind {
             Kind::Mgmt => &self.mgmt,
@@ -769,6 +780,19 @@ mod imp {
         counters: Arc<CensusCounters>,
     ) -> CensusOutcome {
         tracing::info!(monitor, "frame census running");
+        counters
+            .socket_buffer_bytes
+            .store(sock.buffer_bytes, Ordering::Relaxed);
+        let note_lost = |sock: &RxSocket| {
+            let lost = counters.note_socket_lost(sock.dropped());
+            if lost > 0 {
+                tracing::warn!(
+                    lost,
+                    total = counters.socket_lost.load(Ordering::Relaxed),
+                    "the frame-census socket was full; the kernel dropped frames"
+                );
+            }
+        };
         let mut buf = vec![0u8; FRAME_BUF];
         let mut totals = Totals::new(cfg.max_transmitters);
         let mut minute = Minute::new(util::now_unix() / 60 * 60);
@@ -838,6 +862,7 @@ mod imp {
             }
 
             if last_log.elapsed() >= Duration::from_secs(60) {
+                note_lost(&sock);
                 tracing::info!(
                     frames_seen = counters.frames_seen.load(Ordering::Relaxed),
                     transmitters = totals.per_ta.len(),
@@ -851,6 +876,7 @@ mod imp {
             }
         }
 
+        note_lost(&sock);
         flush_minute(&mut log, &minute, host, session_id, &counters, &mut error);
         airtime.flush(minute.minute_unix, host, session_id);
         if let Err(e) = log.finish() {

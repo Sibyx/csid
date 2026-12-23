@@ -209,7 +209,16 @@ fn convert(
     let input = File::open(raw).with_context(|| format!("opening {}", raw.display()))?;
     let mut reader =
         csiq::raw::RawReader::new(BufReader::new(input), width).keeping_vendor_hdr(keep_vendor_hdr);
-    write_csiq(|| reader.next_record(), out, session, labels)
+    let n = write_csiq(|| reader.next_record(), out, session, labels)?;
+    if reader.skipped() > 0 {
+        tracing::warn!(
+            file = %raw.display(),
+            skipped = reader.skipped(),
+            exported = n,
+            "records with a malformed header or payload were left out"
+        );
+    }
+    Ok(n)
 }
 
 /// Convert a VesperCSI or FeitCSI record file to a `.csiq`.
@@ -241,6 +250,47 @@ pub fn import_tool(
         );
     }
     Ok(n)
+}
+
+/// Convert a MediaTek capture file to a `.csiq`, one record per packet.
+///
+/// The counts say how many packets had a missing chain. Those packets are not in
+/// the output.
+pub fn import_mediatek(
+    input: &Path,
+    out: &Path,
+    tool: csiq::mediatek::Tool,
+    width: Option<csiq::Width>,
+) -> Result<csiq::mediatek::Counts> {
+    let file = File::open(input).with_context(|| format!("opening {}", input.display()))?;
+    let mut reader = csiq::mediatek::ChainReader::new(BufReader::new(file), tool, width)
+        .with_context(|| format!("reading {}", input.display()))?;
+    let s = reader.session().clone();
+    let known = |v: u32| (v != 0).then_some(v);
+    let session = serde_json::json!({
+        "imported_from": {
+            "tool": tool.name(),
+            "file": input.file_name().map(|n| n.to_string_lossy()),
+            "host_clock": tool.host_clock(),
+            "radio_clock": "us: 1 MHz firmware counter, 32 bit",
+        },
+        "radio": {
+            "family": "mediatek",
+            "width": reader.width().map(|w| w.as_str()),
+            "control_freq_mhz": known(s.freq_mhz),
+            "center_freq_mhz": known(s.center1_mhz),
+            "interface": s.ifname,
+        },
+        "environment": { "kernel": s.kernel },
+    });
+    let n = write_csiq(|| reader.next_record(), out, Some(&session), None)?;
+    anyhow::ensure!(
+        n > 0,
+        "{} holds no complete packet ({:?})",
+        input.display(),
+        reader.counts()
+    );
+    Ok(reader.counts())
 }
 
 fn write_csiq(
