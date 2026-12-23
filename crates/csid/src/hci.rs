@@ -716,6 +716,8 @@ mod linux {
         let mut observations = 0u64;
         let mut reported = 0u64;
         let mut live_write_failed = false;
+        let mut live_minutes =
+            crate::minute_live::Ring::open(Path::new(crate::minute_live::BLE_PATH));
         let outcome = (|| -> Result<()> {
             while !stop.load(Ordering::Relaxed) {
                 log.rotate_if_due()?;
@@ -727,6 +729,7 @@ mod linux {
                         observations += 1;
                     }
                 }
+                live_minutes.push(log.take_minutes());
                 if last_report.elapsed() >= Duration::from_secs(10) {
                     // Same fields as the in-session `ble scanning` line, so one
                     // set of recording rules reads both. `observations` counts
@@ -772,6 +775,8 @@ mod linux {
             }
             Ok(())
         })();
+        log.close_minute();
+        live_minutes.push(log.take_minutes());
         log.finish()?;
         outcome
     }
