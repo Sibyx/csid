@@ -7,7 +7,7 @@ to any mailing list.** The command and attribute numbers are placeholders.
 |---|---|
 | cfg80211, mac80211, `mac80211_hwsim` on Linux 7.0 | built, passes 29 checks in a virtual machine |
 | Intel `iwlmvm` | compiled only, never loaded on a radio |
-| Loss counters in our iax driver (patch 0027) | built for the fleet kernel, not installed |
+| Loss counters in our iax driver (patch 0027) | run on two fleet nodes since 2026-12-23: 0 incomplete reports, at most 2 chunks per report |
 | `ath11k` | not started, we own no device |
 
 ## Problem
@@ -142,7 +142,7 @@ Patch 0026 of our iax tree counts the first three events, and it keeps the recor
 that follows a broken one. Patch 0027 counts all the others that a driver can see,
 in the debugfs file `csi_stats`. It also drops a record with a missing middle
 chunk. The driver cannot see a full socket, so its last counter is `handed_over`
-and not `delivered`. Patch 0027 builds for the fleet kernel and is not installed.
+and not `delivered`. Two fleet nodes run it since 2026-12-23.
 
 **The limit was one too small.** The constant is 16 chunks and the array has 17
 slots, one for the header. The check rejected slot 16, which is the 16th chunk, so
@@ -186,8 +186,7 @@ hardware. It helps with tests. It probably does not replace a real driver.
 
 ## Order of work
 
-1. Done: all loss counters in the iax driver (patch 0027). Open: install it on one
-   node that somebody can power-cycle, and read the counters.
+1. Done: all loss counters in the iax driver (patch 0027), read on two fleet nodes.
 2. Done: the common layer on Linux 7.0, with `mac80211_hwsim`. Open: load the
    Intel hook on a bench radio, and add a source for this interface to csid.
 3. Get an `ath11k` device, or a partner who has one.
