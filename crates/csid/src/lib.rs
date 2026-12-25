@@ -63,6 +63,7 @@ pub mod inject;
 pub mod link;
 pub mod linkrate;
 pub mod marker;
+pub mod minute_live;
 pub mod nodestate;
 pub mod notify;
 pub mod radio;

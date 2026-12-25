@@ -22,6 +22,7 @@ use crate::ble::{
     ParquetContext, RawAdv, SaltScope,
 };
 use crate::config::BleConfig;
+use crate::minute_live::{BleMinute, BleMinuteStats};
 use crate::util::{now_unix_ns, rfc3339_utc};
 use anyhow::{Context, Result};
 
@@ -50,6 +51,10 @@ pub struct ContinuousLog {
     /// with the pseudonyms it counts. The heartbeat that straddles a rotation
     /// reports only the part after it.
     stats: IntervalStats,
+    /// The open minute for `minute_live`, and the minutes closed since the last
+    /// [`ContinuousLog::take_minutes`]. The open one is the segment's, like the salt.
+    minute: BleMinuteStats,
+    closed_minutes: Vec<BleMinute>,
     context: ParquetContext,
     exporting: Option<JoinHandle<Result<()>>>,
 }
@@ -145,6 +150,8 @@ impl ContinuousLog {
             log: Some(ObservationLog::create(&dir, cfg.flush_every)?),
             hasher,
             stats: IntervalStats::default(),
+            minute: BleMinuteStats::default(),
+            closed_minutes: Vec::new(),
             context,
             exporting: None,
         })
@@ -154,6 +161,7 @@ impl ContinuousLog {
         self.rotate_at(ts)?;
         let obs = self.hasher.observe(adv, ts, matcher);
         self.stats.note(&obs);
+        self.minute.note(&obs);
         self.log
             .as_mut()
             .context("BLE log already closed")?
@@ -172,6 +180,17 @@ impl ContinuousLog {
         self.stats.take()
     }
 
+    /// Close the open minute now: the scan is stopping.
+    pub fn close_minute(&mut self) {
+        let closed = self.minute.close(&self.context.session_id);
+        self.closed_minutes.extend(closed);
+    }
+
+    /// The minutes closed since the last call.
+    pub fn take_minutes(&mut self) -> Vec<BleMinute> {
+        std::mem::take(&mut self.closed_minutes)
+    }
+
     /// Rotate when the wall clock has left this segment. Called from the scan
     /// loop, so a quiet room still seals on time.
     pub fn rotate_if_due(&mut self) -> Result<()> {
@@ -179,11 +198,15 @@ impl ContinuousLog {
     }
 
     fn rotate_at(&mut self, ts: u64) -> Result<()> {
+        let closed = self.minute.close_before(ts, &self.context.session_id);
+        self.closed_minutes.extend(closed);
         if segment_index(ts, self.segment_s) == self.index {
             return Ok(());
         }
         self.join_export(true)?;
-        let next = Self::open_at(
+        // A segment boundary inside a minute splits it: each salt counts its part.
+        self.close_minute();
+        let mut next = Self::open_at(
             &self.root,
             &self.cfg,
             self.segment_s,
@@ -191,6 +214,7 @@ impl ContinuousLog {
             self.chain.clone(),
             ts,
         )?;
+        next.closed_minutes = self.take_minutes();
         let mut old = std::mem::replace(self, next);
         self.exporting = Some(old.seal_async()?);
         Ok(())
@@ -338,6 +362,34 @@ mod tests {
 
     fn key_id_of(byte: u8) -> String {
         ble::FleetKey::from_bytes([byte; 32]).id()
+    }
+
+    #[test]
+    fn minutes_close_on_the_clock_and_at_a_rotation() {
+        const MIN: u64 = 60_000_000_000;
+        let root = tmp_root("minutes");
+        let cfg = BleConfig::default();
+        let mut log = ContinuousLog::open_at(&root, &cfg, 120, "a", chain(5), T0_NS).unwrap();
+        let start = segment_index(T0_NS, 120) * 2 * MIN;
+        let mut log_at = |at: u64| {
+            log.observe(&adv(), at, None).unwrap();
+            log.take_minutes()
+        };
+        assert!(log_at(start + 1).is_empty());
+        assert!(log_at(start + 2).is_empty());
+        let first = log_at(start + MIN);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].minute_unix, start / 1_000_000_000);
+        // The next minute opens a new segment; the closed one names the old.
+        let second = log_at(start + 2 * MIN);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].minute_unix, start / 1_000_000_000 + 60);
+        assert_eq!(second[0].session_id, first[0].session_id);
+        log.close_minute();
+        let third = log.take_minutes();
+        assert_ne!(third[0].session_id, first[0].session_id);
+        log.finish().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -31,6 +31,20 @@
 //! | `csi.<node>.summary` | one JSON object per record |
 //! | `stat.<node>` | the heartbeat, every `--uplink-stat-secs` |
 //!
+//! With `--uplink-ble` the heartbeat also carries, under `ble`, each new live
+//! summary of the continuous BLE scan (`csid::ble_live`, one every 10 s): a
+//! count, an RSSI median, a rate and a histogram, no address and no
+//! pseudonym. It rides on the heartbeat, so it needs no lease, no new subject
+//! and no new permission on the server; it is sent once per document and left
+//! out when the document is stale.
+//!
+//! With `--uplink-minutes` the heartbeat carries, under `census_minutes` and
+//! `ble_minutes`, each newly closed minute of the frame census and of the BLE
+//! scan (`csid::minute_live`): the per-minute counts a live detector reads, by
+//! the archive's own definitions. Delivery is at least once: after a reconnect
+//! or a restart the minutes still in the files are sent again, so a reader
+//! stores them by node, session and minute.
+//!
 //! The NATS client below speaks the plain text protocol (INFO, CONNECT, SUB,
 //! PUB, MSG, PING/PONG) over a blocking `TcpStream`: no TLS, because the path
 //! is the tailnet, and no new crate, because csiscope builds as plain Rust.
@@ -48,6 +62,8 @@ use csiq::CsiRecord;
 use serde_json::json;
 
 use csid::ble::{utc_day, FleetKey, FleetKeyChain};
+use csid::ble_live::Summary as BleSummary;
+use csid::minute_live::{BleMinute, CensusMinute, Entry};
 
 pub const RAW: u8 = 0b01;
 pub const SUMMARY: u8 = 0b10;
@@ -67,6 +83,18 @@ pub struct Config {
     pub clear_macs: Vec<[u8; 6]>,
     pub queue: usize,
     pub stat_every: Duration,
+    /// The BLE scan's live summary to carry on the heartbeat (`--uplink-ble`);
+    /// `None` leaves the heartbeat as it was.
+    pub ble_live: Option<PathBuf>,
+    /// The closed minutes to carry on the heartbeat (`--uplink-minutes`).
+    pub minutes: Option<MinutePaths>,
+}
+
+/// Where csid writes the closed minutes.
+#[derive(Debug, Clone)]
+pub struct MinutePaths {
+    pub census: PathBuf,
+    pub ble: PathBuf,
 }
 
 /// What the ingest thread and the publisher share.
@@ -356,7 +384,41 @@ pub fn summary_payload(
     serde_json::to_vec(&v).unwrap_or_default()
 }
 
-fn stat_payload(tap: &Tap, mask: u8) -> Vec<u8> {
+/// The BLE document this heartbeat should carry: the newest one, when it is
+/// not stale and was not sent before. `last_sent` is the `unix_s` of the
+/// document the previous heartbeats carried.
+pub fn ble_to_send(doc: Option<BleSummary>, now_unix_s: u64, last_sent: u64) -> Option<BleSummary> {
+    let doc = doc?;
+    let fresh = now_unix_s.saturating_sub(doc.unix_s) <= crate::blefile::STALE_AFTER_S;
+    (fresh && doc.unix_s != last_sent).then_some(doc)
+}
+
+/// A minute that started longer ago than this is not sent: it is what a
+/// stopped capture left behind, not news.
+pub const MINUTE_STALE_S: u64 = 600;
+
+/// The entries of `minutes` to send now: fresh and not sent on this
+/// connection. `sent` keeps only what the file still holds.
+pub fn minutes_to_send<T: Entry>(minutes: Vec<T>, now_unix_s: u64, sent: &mut Vec<T>) -> Vec<T> {
+    let new = minutes
+        .iter()
+        .filter(|m| now_unix_s.saturating_sub(m.minute_unix()) <= MINUTE_STALE_S)
+        .filter(|m| !sent.contains(m))
+        .cloned()
+        .collect();
+    *sent = minutes;
+    new
+}
+
+/// What one heartbeat carries besides the counters.
+#[derive(Debug, Default)]
+struct Extras {
+    ble: Option<BleSummary>,
+    census_minutes: Vec<CensusMinute>,
+    ble_minutes: Vec<BleMinute>,
+}
+
+fn stat_payload(tap: &Tap, mask: u8, extras: &Extras) -> Vec<u8> {
     let newest = tap.newest_record_ns.load(Ordering::Relaxed);
     let age = (newest > 0).then(|| (now_unix_ns().saturating_sub(newest)) as f64 / 1e9);
     let per = |a: &[AtomicU64; 2]| json!({"raw": a[0].load(Ordering::Relaxed), "summary": a[1].load(Ordering::Relaxed)});
@@ -365,7 +427,7 @@ fn stat_payload(tap: &Tap, mask: u8) -> Vec<u8> {
         .filter(|(b, _)| mask & b != 0)
         .map(|(_, n)| *n)
         .collect();
-    let v = json!({
+    let mut v = json!({
         "records_seen": tap.records_seen.load(Ordering::Relaxed),
         "seq_gaps": tap.seq_gaps.load(Ordering::Relaxed),
         "newest_record_age_s": age.map(|a| (a * 1000.0).round() / 1000.0),
@@ -375,6 +437,15 @@ fn stat_payload(tap: &Tap, mask: u8) -> Vec<u8> {
         "lease": lease,
         "session_uid": tap.session_uid.load(Ordering::Relaxed),
     });
+    if let Some(doc) = &extras.ble {
+        v["ble"] = serde_json::to_value(doc).unwrap_or_default();
+    }
+    if !extras.census_minutes.is_empty() {
+        v["census_minutes"] = serde_json::to_value(&extras.census_minutes).unwrap_or_default();
+    }
+    if !extras.ble_minutes.is_empty() {
+        v["ble_minutes"] = serde_json::to_value(&extras.ble_minutes).unwrap_or_default();
+    }
     serde_json::to_vec(&v).unwrap_or_default()
 }
 
@@ -560,6 +631,8 @@ fn serve(
 
     let mut last_stat = Instant::now() - cfg.stat_every;
     let mut last_mask = 0u8;
+    let mut last_ble = 0u64;
+    let (mut sent_census, mut sent_ble) = (Vec::new(), Vec::new());
     let outcome: Result<()> = (|| loop {
         if dead.load(Ordering::Relaxed) {
             bail!("the reader stopped");
@@ -577,11 +650,31 @@ fn serve(
         }
         if now.duration_since(last_stat) >= cfg.stat_every {
             last_stat = now;
+            let now_unix_s = now_unix_ns() / 1_000_000_000;
+            let mut extras = Extras {
+                ble: cfg
+                    .ble_live
+                    .as_deref()
+                    .and_then(|path| ble_to_send(crate::blefile::read(path), now_unix_s, last_ble)),
+                ..Default::default()
+            };
+            if let Some(doc) = &extras.ble {
+                last_ble = doc.unix_s;
+            }
+            if let Some(p) = &cfg.minutes {
+                extras.census_minutes = minutes_to_send(
+                    csid::minute_live::read(&p.census),
+                    now_unix_s,
+                    &mut sent_census,
+                );
+                extras.ble_minutes =
+                    minutes_to_send(csid::minute_live::read(&p.ble), now_unix_s, &mut sent_ble);
+            }
             let mut w = writer.lock().expect("uplink writer poisoned");
             publish(
                 &mut *w,
                 &format!("stat.{}", cfg.node),
-                &stat_payload(tap, mask),
+                &stat_payload(tap, mask, &extras),
             )?;
             w.flush()?;
         }
@@ -823,5 +916,118 @@ mod tests {
             [0x3c, 0x22, 0xfb, 1, 2, 10]
         );
         assert!(parse_mac("3c:22:fb").is_err());
+    }
+
+    fn ble_doc(unix_s: u64) -> BleSummary {
+        BleSummary {
+            schema: csid::ble_live::SCHEMA.into(),
+            unix_s,
+            interval_s: 10.0,
+            devices: 23,
+            rssi_median_dbm: Some(-71.0),
+            rate_hz: 41.5,
+            hist_lo_dbm: -100,
+            hist_step_db: 5,
+            hist: vec![0, 2, 9, 8, 4],
+        }
+    }
+
+    fn tap() -> Tap {
+        let (tx, _rx) = sync_channel(1);
+        Tap {
+            mask: AtomicU8::new(0),
+            tx,
+            records_seen: AtomicU64::new(12),
+            seq_gaps: AtomicU64::new(0),
+            newest_record_ns: AtomicU64::new(0),
+            session_uid: AtomicU64::new(0),
+            dropped: [AtomicU64::new(0), AtomicU64::new(0)],
+            sent_records: [AtomicU64::new(0), AtomicU64::new(0)],
+            sent_bytes: [AtomicU64::new(0), AtomicU64::new(0)],
+        }
+    }
+
+    #[test]
+    fn a_new_fresh_ble_document_is_sent_once() {
+        let now = 1_797_600_000;
+        assert_eq!(ble_to_send(None, now, 0), None);
+        let doc = ble_doc(now - 3);
+        assert_eq!(ble_to_send(Some(doc.clone()), now, 0), Some(doc.clone()));
+        // The same document at the next heartbeat: already sent.
+        assert_eq!(ble_to_send(Some(doc.clone()), now + 5, doc.unix_s), None);
+        // The scan stopped and left its last document behind.
+        let old = ble_doc(now - crate::blefile::STALE_AFTER_S - 1);
+        assert_eq!(ble_to_send(Some(old), now, 0), None);
+        // A clock that puts the document in the future is not stale.
+        assert!(ble_to_send(Some(ble_doc(now + 2)), now, 0).is_some());
+    }
+
+    fn ble_minute(minute_unix: u64, devices: u64) -> BleMinute {
+        BleMinute {
+            minute_unix,
+            session_id: "s".into(),
+            devices,
+            near: 1,
+        }
+    }
+
+    #[test]
+    fn each_closed_minute_is_sent_once_per_connection() {
+        let t = 1_797_600_000;
+        let mut sent = Vec::new();
+        let (a, b) = (ble_minute(t, 5), ble_minute(t + 60, 6));
+        assert_eq!(
+            minutes_to_send(vec![a.clone()], t + 65, &mut sent),
+            vec![a.clone()]
+        );
+        assert!(minutes_to_send(vec![a.clone()], t + 70, &mut sent).is_empty());
+        // Two sessions can close the same minute: both go out.
+        let a2 = ble_minute(t, 2);
+        assert_eq!(
+            minutes_to_send(vec![a.clone(), a2.clone(), b.clone()], t + 125, &mut sent),
+            vec![a2, b.clone()]
+        );
+        // What a stopped capture left behind is not sent.
+        assert!(minutes_to_send(vec![a, b], t + 3600, &mut Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn the_heartbeat_carries_the_minutes() {
+        let extras = Extras {
+            ble_minutes: vec![ble_minute(1_797_600_000, 5)],
+            ..Default::default()
+        };
+        let v: serde_json::Value =
+            serde_json::from_slice(&stat_payload(&tap(), 0, &extras)).unwrap();
+        assert_eq!(v["ble_minutes"][0]["devices"], 5);
+        assert!(v.get("census_minutes").is_none());
+    }
+
+    #[test]
+    fn the_heartbeat_carries_ble_only_when_given() {
+        let tap = tap();
+        let plain: serde_json::Value =
+            serde_json::from_slice(&stat_payload(&tap, 0, &Extras::default())).unwrap();
+        assert_eq!(plain["records_seen"], 12);
+        for key in ["ble", "census_minutes", "ble_minutes"] {
+            assert!(plain.get(key).is_none(), "no {key} key without a document");
+        }
+
+        let doc = ble_doc(1_797_600_000);
+        let extras = Extras {
+            ble: Some(doc.clone()),
+            ..Default::default()
+        };
+        let with: serde_json::Value =
+            serde_json::from_slice(&stat_payload(&tap, SUMMARY, &extras)).unwrap();
+        assert_eq!(with["records_seen"], 12);
+        assert_eq!(with["lease"], json!(["summary"]));
+        let back: BleSummary = serde_json::from_value(with["ble"].clone()).unwrap();
+        assert_eq!(back, doc);
+        // No identifier can ride along: the document has none to give.
+        let text = with["ble"].to_string();
+        for banned in ["mac", "addr", "pseudonym", "vendor"] {
+            assert!(!text.contains(banned), "{banned} in {text}");
+        }
     }
 }

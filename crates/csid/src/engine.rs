@@ -396,6 +396,18 @@ pub fn run_session(
             census_counters.clone(),
             // The live airtime textfile goes where the burst textfile goes, when `[burst]` is on.
             cfg.burst.enabled.then(|| cfg.burst.textfile_dir.clone()),
+            crate::minute_live::CensusLive::new(
+                Path::new(crate::minute_live::CENSUS_PATH),
+                crate::minute_live::Scope {
+                    session_id: session_id.clone(),
+                    run_id: status_snap.run_id.clone(),
+                    experiment: status_snap.experiment.clone(),
+                    mode: cfg.capture.mode.clone(),
+                    band: status_snap.band.clone(),
+                    channel: status_snap.channel,
+                    width: status_snap.width.clone(),
+                },
+            ),
         ) {
             Ok(h) => Some(h),
             Err(e) => {

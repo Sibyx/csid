@@ -638,6 +638,7 @@ pub fn spawn(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     counters: std::sync::Arc<CensusCounters>,
     airtime_textfile_dir: Option<std::path::PathBuf>,
+    live: crate::minute_live::CensusLive,
 ) -> Result<CensusHandle> {
     imp::spawn(
         dir,
@@ -648,6 +649,7 @@ pub fn spawn(
         stop,
         counters,
         airtime_textfile_dir,
+        live,
     )
 }
 
@@ -681,11 +683,17 @@ mod imp {
     }
 
     impl AirtimeOut {
-        fn flush(&mut self, minute_start: u64, host: &str, session_id: &str) {
+        /// Returns the minute's signal statistics for the live summary.
+        fn flush(
+            &mut self,
+            minute_start: u64,
+            host: &str,
+            session_id: &str,
+        ) -> Option<crate::airtime::RssiMinute> {
             let a = std::mem::take(&mut self.minute);
             let r = self.rssi.take();
             if a.known_frames + a.unknown_frames == 0 {
-                return;
+                return None;
             }
             let mut failed = None;
             if let Some(f) = self.log.as_mut() {
@@ -703,6 +711,7 @@ mod imp {
                 tracing::warn!(error = %e, "airtime not written; the census continues");
                 self.warned = true;
             }
+            Some(r)
         }
     }
 
@@ -716,6 +725,7 @@ mod imp {
         stop: Arc<AtomicBool>,
         counters: Arc<CensusCounters>,
         airtime_textfile_dir: Option<PathBuf>,
+        live: crate::minute_live::CensusLive,
     ) -> Result<CensusHandle> {
         // Open on the caller's thread so a missing interface or capability
         // fails at setup, where the sidecar records it, rather than mid-run.
@@ -760,6 +770,7 @@ mod imp {
                     &cfg,
                     stop,
                     counters,
+                    live,
                 )
             })
             .context("spawning the frame-census thread")?;
@@ -778,6 +789,7 @@ mod imp {
         cfg: &CensusConfig,
         stop: Arc<AtomicBool>,
         counters: Arc<CensusCounters>,
+        mut live: crate::minute_live::CensusLive,
     ) -> CensusOutcome {
         tracing::info!(monitor, "frame census running");
         counters
@@ -819,7 +831,8 @@ mod imp {
                     let this_minute = now_s / 60 * 60;
                     if this_minute != minute.minute_unix {
                         flush_minute(&mut log, &minute, host, session_id, &counters, &mut error);
-                        airtime.flush(minute.minute_unix, host, session_id);
+                        let rssi = airtime.flush(minute.minute_unix, host, session_id);
+                        live.note(&minute, rssi.as_ref());
                         minute = Minute::new(this_minute);
                     }
                     match classify(frame) {
@@ -857,9 +870,11 @@ mod imp {
             let wall_minute = util::now_unix() / 60 * 60;
             if wall_minute > minute.minute_unix {
                 flush_minute(&mut log, &minute, host, session_id, &counters, &mut error);
-                airtime.flush(minute.minute_unix, host, session_id);
+                let rssi = airtime.flush(minute.minute_unix, host, session_id);
+                live.note(&minute, rssi.as_ref());
                 minute = Minute::new(wall_minute);
             }
+            live.settle(util::now_unix());
 
             if last_log.elapsed() >= Duration::from_secs(60) {
                 note_lost(&sock);
@@ -878,7 +893,9 @@ mod imp {
 
         note_lost(&sock);
         flush_minute(&mut log, &minute, host, session_id, &counters, &mut error);
-        airtime.flush(minute.minute_unix, host, session_id);
+        let rssi = airtime.flush(minute.minute_unix, host, session_id);
+        live.note(&minute, rssi.as_ref());
+        live.finish();
         if let Err(e) = log.finish() {
             error = Some(format!("closing the frame census failed: {e:#}"));
         }
@@ -954,6 +971,7 @@ mod imp {
         _stop: Arc<AtomicBool>,
         _counters: Arc<CensusCounters>,
         _airtime_textfile_dir: Option<std::path::PathBuf>,
+        _live: crate::minute_live::CensusLive,
     ) -> Result<CensusHandle> {
         anyhow::bail!(
             "[census].enabled requires Linux (AF_PACKET on the monitor interface); \

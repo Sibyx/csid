@@ -16,6 +16,36 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+### Added
+
+- **The closed minutes of the frame census and of the BLE scan, live**
+  (`minute_live.rs`). Two new runtime files, `/run/csid/census-minutes.json`
+  (`csid-census-minutes/1`) and `/run/csid/ble-minutes.json`
+  (`csid-ble-minutes/1`), each with the last five closed minutes. A census
+  minute holds the distinct probe-request transmitters, the beacons, the frames
+  per type without the lab's injectors, the injectors' frames, the median RSSI
+  of the other frames per antenna, and the session's id, run, profile, mode,
+  band, channel and width. A BLE minute holds the distinct pseudonyms (public
+  addresses and lab handsets left out) and how many were at -70 dBm or
+  stronger. The definitions are those of the archive queries, so a threshold
+  fitted on the lake applies to the live value. Counts only: no address and no
+  pseudonym. A minute without a row is absent, never zero. No new profile key.
+- **csiscope: those minutes on the stream heartbeat** (`--uplink-minutes`, off
+  by default), under `census_minutes` and `ble_minutes`, each minute once per
+  connection. After a reconnect the minutes still in the files are sent again:
+  a reader stores them by node, session and minute.
+- **csiscope: the BLE scan's live summary on the stream heartbeat**
+  (`--uplink-ble`, off by default). With the flag, `stat.<node>` carries each
+  new `/run/csid/ble.json` document (`csid-ble-live/1`) under the key `ble`:
+  the count of address labels, the RSSI median, the advertisement rate and
+  the histogram, once per document (one every 10 s) and never a stale one
+  (older than 35 s). The document holds no address and no pseudonym, so
+  nothing new leaves the node that a listener could tie to a device. It rides
+  on the heartbeat, so it needs no lease, no new subject and no change to the
+  server's permissions; a reader that does not know the key ignores it (the
+  lab's controller reads the heartbeat with `dict.get`). It adds a few hundred bytes
+  to one heartbeat in two. Unit-tested on a Mac; not run on a node.
+
 ## [0.11.0] - 2026-12-22
 
 A minor release: csid counts what it loses. New sidecar fields with serde defaults

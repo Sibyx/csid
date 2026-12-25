@@ -382,6 +382,11 @@ trigger), `vht_bfi` and `he_bfi` (compressed beamforming reports, which the
 VHT and HE action categories send in the clear). `ndpa` without `*_bfi` means
 the access points sound and nobody answers unprotected.
 
+While the census runs, each closed minute is also summarised to
+`/run/csid/census-minutes.json` (`csid-census-minutes/1`, the last five
+minutes): counts and the session's channel, no address. `csiscope
+--uplink-minutes` puts each new minute on the stream heartbeat.
+
 ### `[survey]` — channel survey on the management radio
 
 | Key | Type | Notes |

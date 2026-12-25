@@ -147,6 +147,26 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     uplink_stat_secs: u64,
 
+    /// Carry the BLE scan's live summary (`--ble-live`) on the heartbeat, once
+    /// per new document: a count, an RSSI median, a rate and a histogram, no
+    /// address and no pseudonym. Off when absent.
+    #[arg(long)]
+    uplink_ble: bool,
+
+    /// Carry each closed minute of the frame census and of the BLE scan on the
+    /// heartbeat: counts by the archive's definitions, no address and no
+    /// pseudonym. Off when absent.
+    #[arg(long)]
+    uplink_minutes: bool,
+
+    /// The closed census minutes csid writes.
+    #[arg(long, default_value = csid::minute_live::CENSUS_PATH)]
+    census_minutes: PathBuf,
+
+    /// The closed BLE minutes csid-ble writes.
+    #[arg(long, default_value = csid::minute_live::BLE_PATH)]
+    ble_minutes: PathBuf,
+
     /// Increase log verbosity (repeatable).
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -214,6 +234,11 @@ fn run(cli: Cli) -> Result<()> {
             clear_macs,
             queue: cli.uplink_queue,
             stat_every: std::time::Duration::from_secs(cli.uplink_stat_secs.max(1)),
+            ble_live: cli.uplink_ble.then(|| cli.ble_live.clone()),
+            minutes: cli.uplink_minutes.then(|| csiscope::uplink::MinutePaths {
+                census: cli.census_minutes.clone(),
+                ble: cli.ble_minutes.clone(),
+            }),
         })?;
     }
 
