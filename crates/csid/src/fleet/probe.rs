@@ -552,7 +552,7 @@ pub fn probe(opts: &ProbeOptions) -> Result<ProbeReport> {
             .filter(|s| *s > 0.0);
 
         let bytes_per_s = (opts.window_s > 0.0 && raw_len > 0)
-            .then(|| windowed.len() as f64 * 300.0 / opts.window_s);
+            .then_some(windowed.len() as f64 * 300.0 / opts.window_s);
         health.disk = disk_health(&opts.spool, bytes_per_s);
         health.ble = ble_health(&dir, &sidecar, opts.window_s, now_ns);
 

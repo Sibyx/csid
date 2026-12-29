@@ -140,7 +140,7 @@ impl Snapshot {
     /// `records / frames_seen`, or `None` when the radio has delivered nothing
     /// at all — which is a different fact from a yield of zero.
     pub fn yield_ratio(&self) -> Option<f64> {
-        (self.frames_seen > 0).then(|| self.records as f64 / self.frames_seen as f64)
+        (self.frames_seen > 0).then_some(self.records as f64 / self.frames_seen as f64)
     }
 
     /// The same ratio counting only records that carry a channel estimate.
@@ -159,7 +159,7 @@ impl Snapshot {
     ///
     /// `None` when no records have arrived — distinct from a share of zero.
     pub fn empty_fraction(&self) -> Option<f64> {
-        (self.records > 0).then(|| self.empty_records as f64 / self.records as f64)
+        (self.records > 0).then_some(self.empty_records as f64 / self.records as f64)
     }
 }
 
