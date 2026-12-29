@@ -1011,12 +1011,14 @@ pub fn run_session(
     // so the radio is free while the session seals and exports. The counters
     // are read first; the guard owns them.
     let link_traffic = link_guard.traffic_counts();
-    // The station table exists only while the access point does.
-    let link_stations =
-        (cfg.capture.mode == "ap").then(|| crate::link::read_stations(&cfg.ap.interface));
-    // The whole session's clients, with a last poll while the access point
-    // and dnsmasq still run.
-    let link_clients = link_guard.finish_clients();
+    // The whole session's clients and the last table row of each, with a last
+    // poll while the access point and dnsmasq still run. A read here alone
+    // came too late: the stations of a link cell stop before its access point,
+    // so the table was empty in every one of those sessions.
+    let (link_clients, link_stations) = match link_guard.finish_clients() {
+        Some(h) => (Some(h.clients), h.stations),
+        None => (None, None),
+    };
     // The leases, and dnsmasq's log into the session directory, before the
     // guard stops dnsmasq and removes its working directory.
     let dhcp_leases = link_guard.finish_dhcp(&dir);

@@ -16,6 +16,32 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
+**A sidecar field changes its meaning: `summary.link_stations`.** It keeps its
+name and its row fields and gains `last_seen_unix`. A reader tells the two forms
+apart by that field or by `environment.csid_version`. No schema identifier, CSIQ
+field or profile key changes.
+
+### Changed (breaking)
+
+- **`summary.link_stations` lists every station of the session, not the stations
+  at close.** It holds the last `iw station dump` row of each, from the 10 s
+  client poll, with the poll's time in `last_seen_unix`. The single reading at
+  close came after the stations had left: in all 54 access point sessions in the
+  lake with a client, the last sighting is before the session end (median 63 s),
+  and the table was empty.
+
+### Fixed
+
+- **A failed `iw station dump` is no longer an empty station table.**
+  `summary.link_stations` is absent when no poll could read it. In
+  `summary.link_clients`, one failed poll no longer adds an association.
+
+### Not measured
+
+- The new rows on a node. Unit-tested only.
+
 ## [0.12.1] - 2026-12-29
 
 A patch release for csiscope's stream uplink. csid, the file formats and the

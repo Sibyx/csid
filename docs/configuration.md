@@ -470,14 +470,18 @@ All of it is undone at close, and on every error path.
 | `ftm_responder` | bool | Default `false`. `ftm_responder=1` in hostapd: answer 802.11mc FTM ranging requests. On 2026-12-02 a monad03 AX210 ranged to the monad02 access point (`iw dev wlp1s0 measurement ftm_request`, request line `<bssid> bw=80 cf=5745 cf1=5775 asap ftms_per_burst=8`): status SUCCESS, raw RTT 151,911 and 154,700 ps at 8.27 m surveyed, so uncalibrated by about 98 ns. csid does not run the initiator. |
 | `dhcp_range` | string | 0.7.0, default empty (no DHCP). `"start,end[,netmask][,lease]"`, e.g. `"10.149.0.100,10.149.0.200,255.255.255.0,10m"`. Runs `dnsmasq` on `interface` for the session, after `[link].address` is set, and stops it at close. The pool must lie inside `[link].address`'s subnet and must not contain that address. DHCP only: no DNS (`--port=0`), and an empty router and DNS option, so a client gets an address and no default route over this network (a phone keeps mobile data as its way out; not yet tested on a phone). `--quiet-dhcp`: no transaction is logged. Needs `dnsmasq` on the node, with the packaged `dnsmasq.service` disabled. |
 
-**At close** (0.6.0, 0.7.0) an access point session reads two tables before it
-stops `hostapd`:
+**At close** an access point session writes two tables before it stops
+`hostapd`:
 
-- `summary.link_stations`: every station associated at that moment, from
-  `iw dev <ap> station dump` (MAC, connected and inactive time, packets,
-  retries, failures, last and average signal, both bitrates verbatim). A
-  station that left earlier is not listed. An empty list also results when
-  `iw` fails.
+- `summary.link_stations`: the last `iw dev <ap> station dump` row of every
+  station of the session (MAC, connected and inactive time, packets, retries,
+  failures, last and average signal, both bitrates verbatim), from the 10 s poll
+  below and a last poll at close. `last_seen_unix` is the poll that read the
+  row, so its counters are up to 10 s older than the station's departure. After
+  a reassociation they cover the last association only. The field is absent when
+  `iw` never answered, and an empty list means that no poll listed a station.
+  Before 0.13.0 this was one reading at close, without `last_seen_unix`: a
+  station that left earlier is missing there, and a failed `iw` is an empty list.
 - `summary.dhcp_leases` (with `dhcp_range`): every lease dnsmasq held (MAC, IP,
   expiry in Unix seconds, absent for an infinite lease). The client's hostname
   is in dnsmasq's lease file and is deliberately not kept: on a phone it is
@@ -491,8 +495,9 @@ associated or leased, with the last leased IP, the first and last poll that saw
 it associated (`first_assoc_unix`, `last_assoc_unix`), `assoc_polls` (times
 10 s is about its time associated), `associations` (absent at the previous
 poll, or a `connected time` that fell), the first and last poll that saw its
-lease, and the largest `rx packets`. Use it, not the two close-time tables, to
-join a client that left early to its frames. No hostname is read. Times are the
+lease, and the largest `rx packets`. Use it, not `summary.dhcp_leases`, to
+join a client that left early to its frames. A poll whose `iw` call fails counts
+as no reading (0.13.0), not as a departure. No hostname is read. Times are the
 node clock in Unix seconds.
 
 The dnsmasq child binds UDP 67, so `csid@.service` carries

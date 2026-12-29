@@ -387,14 +387,16 @@ pub struct SummaryMeta {
     /// Paced link stream totals — present only when `[link].traffic_hz > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_traffic: Option<LinkTrafficSummary>,
-    /// Access point (0.6.0): every station associated at close, from
-    /// `iw dev <ap> station dump`. A station that left before the close is not
-    /// listed; its frames are still in the capture under its address.
+    /// Access point: the last `iw dev <ap> station dump` row of every station
+    /// of the session, from the 10 s poll, with its time in `last_seen_unix`
+    /// (0.13.0). Absent when `iw` never answered, empty when no station was
+    /// ever listed. From 0.6.0 to 0.12.1 this was one reading at close: a
+    /// station that left earlier is missing and `last_seen_unix` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_stations: Option<Vec<crate::link::StationInfo>>,
     /// Access point (0.8.0): every client of the whole session, from a poll of
     /// the station table and the lease file every 10 s, with first and last
-    /// seen times. Unlike `link_stations`, a client that left early is listed.
+    /// seen times. The counters of its last poll are in `link_stations`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_clients: Option<Vec<crate::link::LinkClient>>,
     /// Associated capture (0.10.0): the account of `link-rates.jsonl`, a poll

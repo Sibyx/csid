@@ -147,10 +147,11 @@ pub const CLIENT_POLL: Duration = Duration::from_secs(10);
 
 /// One client of the access point over the whole session (`summary.link_clients`).
 ///
-/// `summary.link_stations` and `summary.dhcp_leases` are read at close only, so
-/// a phone that left an hour before the close is in neither. This record is
+/// `summary.dhcp_leases` is read at close only, so a phone that left an hour
+/// before the close is not in it. This record is
 /// built from a poll every [`CLIENT_POLL`] for the whole session, so every
-/// client that associated or held a lease is listed with when. Times are Unix
+/// client that associated or held a lease is listed with when. The same poll
+/// keeps each station's last table row (`summary.link_stations`). Times are Unix
 /// seconds on the node clock (no RTC: a clock step moves them). No hostname is
 /// read or kept.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -189,6 +190,9 @@ pub struct ClientLog {
     clients: std::collections::BTreeMap<String, LinkClient>,
     /// `connected time` per MAC at the previous poll; absent = not associated.
     previous: std::collections::HashMap<String, u64>,
+    /// The last station-table row per MAC, stamped with the poll that read it.
+    /// `None` until a read of the table succeeds.
+    stations: Option<std::collections::BTreeMap<String, StationInfo>>,
 }
 
 impl ClientLog {
@@ -202,8 +206,33 @@ impl ClientLog {
     }
 
     /// Merge one poll: the station table and the leases read at `now_unix`.
-    pub fn observe(&mut self, now_unix: u64, stations: &[StationInfo], leases: &[DhcpLease]) {
+    /// `stations` is `None` when the table could not be read. That poll says
+    /// nothing about who is associated, so it neither ends an association nor
+    /// starts one at the next poll.
+    pub fn observe(
+        &mut self,
+        now_unix: u64,
+        stations: Option<&[StationInfo]>,
+        leases: &[DhcpLease],
+    ) {
+        if let Some(stations) = stations {
+            self.observe_stations(now_unix, stations);
+        }
+        for lease in leases {
+            let mac = lease.mac.to_ascii_lowercase();
+            if mac.is_empty() {
+                continue;
+            }
+            let c = self.entry(&mac);
+            c.ip = Some(lease.ip.clone());
+            c.first_lease_unix.get_or_insert(now_unix);
+            c.last_lease_unix = Some(now_unix);
+        }
+    }
+
+    fn observe_stations(&mut self, now_unix: u64, stations: &[StationInfo]) {
         let mut seen = std::collections::HashMap::new();
+        self.stations.get_or_insert_with(Default::default);
         for st in stations {
             let mac = st.mac.to_ascii_lowercase();
             if mac.is_empty() {
@@ -224,25 +253,43 @@ impl ClientLog {
             if let Some(rx) = st.rx_packets {
                 c.rx_packets_max = Some(c.rx_packets_max.map_or(rx, |m| m.max(rx)));
             }
+            if let Some(rows) = self.stations.as_mut() {
+                rows.insert(
+                    mac.clone(),
+                    StationInfo {
+                        mac: mac.clone(),
+                        last_seen_unix: Some(now_unix),
+                        ..st.clone()
+                    },
+                );
+            }
             seen.insert(mac, connected);
         }
         self.previous = seen;
-        for lease in leases {
-            let mac = lease.mac.to_ascii_lowercase();
-            if mac.is_empty() {
-                continue;
-            }
-            let c = self.entry(&mac);
-            c.ip = Some(lease.ip.clone());
-            c.first_lease_unix.get_or_insert(now_unix);
-            c.last_lease_unix = Some(now_unix);
-        }
     }
 
     /// Every client seen so far, ordered by MAC.
     pub fn clients(&self) -> Vec<LinkClient> {
         self.clients.values().cloned().collect()
     }
+
+    /// The last row of every station seen so far, ordered by MAC. `None` when
+    /// no poll could read the table; `Some(empty)` when it was read and never
+    /// listed a station.
+    pub fn stations(&self) -> Option<Vec<StationInfo>> {
+        self.stations
+            .as_ref()
+            .map(|rows| rows.values().cloned().collect())
+    }
+}
+
+/// What the client log of a session leaves in the sidecar.
+#[derive(Debug, Default)]
+pub struct ClientHistory {
+    /// `summary.link_clients`.
+    pub clients: Vec<LinkClient>,
+    /// `summary.link_stations`, see [`ClientLog::stations`].
+    pub stations: Option<Vec<StationInfo>>,
 }
 
 /// The running poll of [`ClientLog`] (an access point session).
@@ -268,7 +315,7 @@ fn poll_clients(iface: &str, leases: Option<&std::path::Path>, log: &Mutex<Clien
         .map(|p| parse_leases(&fs::read_to_string(p).unwrap_or_default()))
         .unwrap_or_default();
     if let Ok(mut l) = log.lock() {
-        l.observe(unix_now(), &stations, &leases);
+        l.observe(unix_now(), stations.as_deref(), &leases);
     }
 }
 
@@ -366,18 +413,28 @@ impl LinkGuard {
     }
 
     /// Stop the poll, take one last reading and return every client of the
-    /// session. Call while the access point (and dnsmasq) still run. `None`
-    /// when no client log was started.
-    pub fn finish_clients(&mut self) -> Option<Vec<LinkClient>> {
+    /// session with its last station-table row. Call while the access point
+    /// (and dnsmasq) still run. `None` when no client log was started.
+    pub fn finish_clients(&mut self) -> Option<ClientHistory> {
         let mut p = self.clients.take()?;
         p.stop.store(true, Ordering::Relaxed);
         if let Some(h) = p.handle.take() {
             let _ = h.join();
         }
         poll_clients(&p.iface, p.leases.as_deref(), &p.log);
-        let clients = p.log.lock().map(|l| l.clients()).unwrap_or_default();
-        tracing::info!(clients = clients.len(), "client log finished");
-        Some(clients)
+        let history = p
+            .log
+            .lock()
+            .map(|l| ClientHistory {
+                clients: l.clients(),
+                stations: l.stations(),
+            })
+            .unwrap_or_default();
+        if history.stations.is_none() {
+            tracing::warn!(iface = %p.iface, "the station table was never read");
+        }
+        tracing::info!(clients = history.clients.len(), "client log finished");
+        Some(history)
     }
 
     /// Run dnsmasq on `iface` for the session (`[ap].dhcp_range`). Call after
@@ -1120,6 +1177,10 @@ pub struct StationInfo {
     pub tx_bitrate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rx_bitrate: Option<String>,
+    /// 0.13.0, `summary.link_stations` only: the poll that read this row, Unix
+    /// seconds on the node clock. The other fields are as of this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_unix: Option<u64>,
 }
 
 /// Parse `iw dev <iface> station dump`. Unknown lines are ignored, so a newer
@@ -1166,11 +1227,10 @@ pub fn parse_station_dump(text: &str) -> Vec<StationInfo> {
     out
 }
 
-/// The stations of the access point on `iface`, empty when `iw` fails.
-pub fn read_stations(iface: &str) -> Vec<StationInfo> {
-    util::run_opt("iw", &["dev", iface, "station", "dump"])
-        .map(|t| parse_station_dump(&t))
-        .unwrap_or_default()
+/// The stations on `iface` now: `None` when `iw` fails, `Some(empty)` when it
+/// lists none.
+pub fn read_stations(iface: &str) -> Option<Vec<StationInfo>> {
+    util::run_opt("iw", &["dev", iface, "station", "dump"]).map(|t| parse_station_dump(&t))
 }
 
 /// `Power save: on` / `off` from `iw dev <iface> get power_save`.
@@ -1480,20 +1540,20 @@ BSS 00:11:22:33:44:66(on wlp1s0)\n\
         let mut log = ClientLog::default();
         log.observe(
             100,
-            &[st("AA:00:00:00:00:01", 5, 40)],
+            Some(&[st("AA:00:00:00:00:01", 5, 40)]),
             &[lease("aa:00:00:00:00:01", "10.149.0.101")],
         );
         log.observe(
             110,
-            &[
+            Some(&[
                 st("aa:00:00:00:00:01", 15, 900),
                 st("aa:00:00:00:00:02", 3, 10),
-            ],
+            ]),
             &[],
         );
         // :01 left; :02 left and came back between polls (connected time fell).
-        log.observe(120, &[st("aa:00:00:00:00:02", 2, 5)], &[]);
-        log.observe(130, &[], &[]);
+        log.observe(120, Some(&[st("aa:00:00:00:00:02", 2, 5)]), &[]);
+        log.observe(130, Some(&[]), &[]);
         let c = log.clients();
         assert_eq!(c.len(), 2);
         let a = &c[0];
@@ -1518,6 +1578,39 @@ BSS 00:11:22:33:44:66(on wlp1s0)\n\
         assert_eq!(b.ip, None);
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("hostname"), "{json}");
+        // The table was empty at the last poll, and both rows are still there.
+        let rows = log.stations().expect("the table was read");
+        let row = |i: usize| {
+            let r = &rows[i];
+            (r.mac.as_str(), r.last_seen_unix, r.rx_packets)
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(row(0), ("aa:00:00:00:00:01", Some(110), Some(900)));
+        assert_eq!(row(1), ("aa:00:00:00:00:02", Some(120), Some(5)));
+    }
+
+    /// `iw` failing is not an empty table: it is null when no poll succeeded,
+    /// and one failed poll does not split an association in two.
+    #[test]
+    fn a_failed_station_read_is_not_an_empty_table() {
+        let mut log = ClientLog::default();
+        log.observe(100, None, &[]);
+        assert_eq!(log.stations(), None);
+        log.observe(110, Some(&[]), &[]);
+        assert_eq!(log.stations(), Some(vec![]));
+
+        let st = |connected: u64| StationInfo {
+            mac: "aa:00:00:00:00:01".into(),
+            connected_s: Some(connected),
+            ..StationInfo::default()
+        };
+        log.observe(120, Some(&[st(5)]), &[]);
+        log.observe(130, None, &[]);
+        log.observe(140, Some(&[st(25)]), &[]);
+        log.observe(150, None, &[]);
+        let c = log.clients();
+        assert_eq!((c[0].assoc_polls, c[0].associations), (2, 1));
+        assert_eq!(log.stations().unwrap()[0].last_seen_unix, Some(140));
     }
 
     #[test]

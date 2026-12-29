@@ -9,7 +9,7 @@
 //! 484, 242 or 52 tones in place of 996 (library, 2026-12-10: of three
 //! stations on one profile, one sounded the access point at 80 MHz). Until
 //! this module nothing recorded which rate a link used while it ran:
-//! `summary.link_stations` is one reading at close, on the access point only.
+//! `summary.link_stations` is one row per station, on the access point only.
 //!
 //! # What it does
 //!
@@ -359,7 +359,7 @@ pub fn start(iface: &str, session_dir: &Path, fixed_rate: Option<u32>) -> Result
         .name("csid-link-rates".into())
         .spawn(move || {
             while !t_stop.load(Ordering::Relaxed) {
-                let stations = crate::link::read_stations(&t_iface);
+                let stations = crate::link::read_stations(&t_iface).unwrap_or_default();
                 let dir = stations_root(Path::new(MAC80211_DEBUGFS), &t_iface);
                 if let Ok(mut s) = t_state.lock() {
                     poll(
@@ -407,7 +407,7 @@ impl RateLog {
         let Some(dir) = stations_root(Path::new(MAC80211_DEBUGFS), &self.iface) else {
             return;
         };
-        for st in crate::link::read_stations(&self.iface) {
+        for st in crate::link::read_stations(&self.iface).unwrap_or_default() {
             if let Some(p) = peer_file(&dir, &st.mac, "fixed_rate") {
                 if let Err(e) = fs::write(&p, rate_word(0)) {
                     tracing::warn!(peer = %st.mac, error = %e, "releasing the fixed link rate failed");
