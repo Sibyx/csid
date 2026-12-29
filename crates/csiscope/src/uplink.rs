@@ -545,8 +545,9 @@ pub fn connect(cfg: &Config) -> Result<(TcpStream, BufReader<TcpStream>)> {
             Some(Inbound::Other) => break,  // PONG (or +OK) ends the handshake
         }
     }
-    // The reader thread blocks on reads from now on; the server pings every
-    // 20 s, so a 75 s silence is a dead connection.
+    // The reader thread blocks on reads from now on. Every heartbeat asks the
+    // server for a PONG (see [`heartbeat`]), so a 75 s silence is a dead
+    // connection.
     reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(75)))?;
@@ -557,6 +558,15 @@ fn publish(w: &mut impl Write, subject: &str, payload: &[u8]) -> std::io::Result
     write!(w, "PUB {subject} {}\r\n", payload.len())?;
     w.write_all(payload)?;
     w.write_all(b"\r\n")
+}
+
+/// One heartbeat: the `stat.<node>` message and a client PING. The PING is what
+/// keeps the read side alive. The server does not ping a client that publishes,
+/// so without it an idle uplink reads nothing, runs into the read timeout and
+/// reconnects (every ~82 s on the fleet, 2026-12-06 to 2026-12-29).
+fn heartbeat(w: &mut impl Write, subject: &str, payload: &[u8]) -> std::io::Result<()> {
+    publish(w, subject, payload)?;
+    w.write_all(b"PING\r\n")
 }
 
 // ── the thread ──────────────────────────────────────────────────────────────
@@ -671,7 +681,7 @@ fn serve(
                     minutes_to_send(csid::minute_live::read(&p.ble), now_unix_s, &mut sent_ble);
             }
             let mut w = writer.lock().expect("uplink writer poisoned");
-            publish(
+            heartbeat(
                 &mut *w,
                 &format!("stat.{}", cfg.node),
                 &stat_payload(tap, mask, &extras),
@@ -945,6 +955,58 @@ mod tests {
             sent_records: [AtomicU64::new(0), AtomicU64::new(0)],
             sent_bytes: [AtomicU64::new(0), AtomicU64::new(0)],
         }
+    }
+
+    /// NATS does not ping a client that publishes. The server here never pings
+    /// either; it only answers. The uplink must outlive its own read timeout.
+    #[test]
+    fn an_idle_uplink_outlives_the_read_timeout_without_a_server_ping() {
+        const READ_TIMEOUT: Duration = Duration::from_millis(1000);
+        const SERVED: Duration = Duration::from_millis(3000);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let (t0, mut seen, mut buf) = (Instant::now(), Vec::new(), [0u8; 4096]);
+            let mut answered = 0;
+            while t0.elapsed() < SERVED {
+                match std::io::Read::read(&mut s, &mut buf) {
+                    Ok(0) => break, // the client gave up
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    Err(_) => continue,
+                }
+                let pings = seen.windows(8).filter(|w| w == b"\r\nPING\r\n").count();
+                for _ in answered..pings {
+                    s.write_all(b"PONG\r\n").unwrap();
+                }
+                answered = pings;
+            }
+            (t0.elapsed(), answered)
+        });
+
+        let writer = TcpStream::connect(addr).unwrap();
+        let reader = BufReader::new(writer.try_clone().unwrap());
+        writer.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let cfg = Config {
+            url: addr.to_string(),
+            node: "m".into(),
+            user: String::new(),
+            password: String::new(),
+            fleet_key: None,
+            clear_macs: vec![],
+            queue: 16,
+            stat_every: Duration::from_millis(200),
+            ble_live: None,
+            minutes: None,
+        };
+        let (_tx, rx) = sync_channel(1);
+        let end = serve(&cfg, &tap(), &rx, &mut pseudo(), writer, reader);
+        assert!(end.is_err(), "it ends when the server closes");
+        let (lived, answered) = server.join().unwrap();
+        assert!(lived >= SERVED, "the uplink gave up after {lived:?}");
+        assert!(answered >= 3, "{answered} PINGs");
     }
 
     #[test]

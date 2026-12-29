@@ -16,6 +16,23 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-29
+
+A patch release for csiscope's stream uplink. csid, the file formats and the
+profile keys do not change.
+
+### Fixed
+
+- **csiscope: the stream uplink no longer reconnects every ~82 s.** The uplink
+  closes a connection after 75 s without a byte from the server and relied on the
+  server's PING. NATS does not ping a client that publishes, and the 5 s heartbeat
+  is a publish, so every idle uplink dropped and reconnected: 862 to 1,054 times
+  per node in 24 h on the fleet, since the first uplink deploy on 2026-12-06. Each
+  heartbeat now also sends a client PING, and the server's PONG keeps the read
+  alive. A real loss of the server is still detected within 75 s. With
+  `--uplink-minutes` this also ends the repeated minutes that followed each of
+  those reconnects. Delivery stays at least once.
+
 ## [0.12.0] - 2026-12-29
 
 A minor release: per-minute counts of the frame census and of the BLE scan, live.
