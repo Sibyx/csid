@@ -16,6 +16,13 @@ own changelog in `python/README.md`.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+A minor release: per-minute counts of the frame census and of the BLE scan, live.
+Two new runtime files with new schema identifiers (`csid-census-minutes/1`,
+`csid-ble-minutes/1`) and two new csiscope flags, both off by default. The session
+files, the sidecar and the profile keys do not change.
+
 ### Added
 
 - **The closed minutes of the frame census and of the BLE scan, live**
@@ -45,6 +52,10 @@ own changelog in `python/README.md`.
   server's permissions; a reader that does not know the key ignores it (the
   lab's controller reads the heartbeat with `dict.get`). It adds a few hundred bytes
   to one heartbeat in two. Unit-tested on a Mac; not run on a node.
+
+### Not measured
+
+- The two minute files and the two flags on a node.
 
 ## [0.11.0] - 2026-12-22
 
